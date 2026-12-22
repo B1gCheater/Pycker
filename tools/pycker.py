@@ -64,7 +64,7 @@ ZSTD_SOURCES = [
     "lib/decompress/zstd_decompress.c",
     "lib/decompress/zstd_decompress_block.c",
 ]
-DEFAULT_ZSTD_LEVEL = 19
+DEFAULT_ZSTD_LEVEL = 10
 PAYLOAD_ALIGN = 16
 
 KIND_CORE, KIND_NATIVE, KIND_PYD, KIND_PYC, KIND_APP = 1, 2, 3, 4, 5

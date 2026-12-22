@@ -24,8 +24,9 @@ runtime and all dependencies run directly from memory.
   link-time symbols inside its own image, never by reading its own file or by
   parsing PE section names. This also makes the output friendly to PE rewriters
   and in-memory loaders.
-- **zstd compression**: the raw payload is 27.82 MiB; `zstd -19` brings the
-  full example down to 8.88 MiB. Decompression at startup takes tens of
+- **zstd compression**: the raw payload is 27.82 MiB; the default `zstd -10`
+  brings the full example down to 9.82 MiB (`--zstd-level 19` reaches 8.88 MiB
+  at the cost of a slower build). Decompression at startup takes tens of
   milliseconds.
 - **`--trim`**: static bytecode analysis of the bundled pyc files keeps only
   the standard-library closure your script imports (all codecs are always kept).
@@ -74,7 +75,7 @@ pycker.bat build <script.py> -o <output.exe> [options]
 | Option | Description |
 | --- | --- |
 | `-o, --output <file>` | Output executable path (required). Parent directories are created. |
-| `--zstd-level <1..22>` | zstd compression level, default `19`. Can also be set with `PYCKER_ZSTD_LEVEL`. |
+| `--zstd-level <1..22>` | zstd compression level, default `10`. Can also be set with `PYCKER_ZSTD_LEVEL`. |
 | `--no-compress` | Embed the raw inner pack (legacy path, about 28 MiB for the full runtime). |
 | `--trim` | Keep only standard-library modules reachable from the script (see [Trimming](#trimming)). |
 | `--include <a,b>` | Extra standard-library modules to keep with `--trim` (comma separated, spaces are trimmed). |
@@ -197,11 +198,12 @@ Measured sizes with the full standard library:
 | Build | Output size | Notes |
 | --- | --- | --- |
 | Full runtime, `--no-compress` | 28.00 MiB | Raw inner container |
-| Full runtime, zstd -19 (default) | 8.88 MiB | Payload 8.71 MiB |
-| `--trim` (`hello.py`) | 6.78 MiB | 304 pyc, 12/22 pyd |
-| `--trim` (`t_stdlib.py`) | 6.88 MiB | 311 pyc, 14/22 pyd |
-| `--trim --include asyncio` (`t_native.py`) | 7.95 MiB | 384 pyc, 20/22 pyd |
-| `--trim` (`t_threads.py`) | 7.08 MiB | Runs threads, thread pool and asyncio |
+| Full runtime, zstd -10 (default) | 9.82 MiB | Payload 9.64 MiB |
+| Full runtime, zstd -19 (`--zstd-level 19`) | 8.88 MiB | Payload 8.71 MiB |
+| `--trim` (`hello.py`) | 7.49 MiB | 304 pyc, 12/22 pyd |
+| `--trim` (`t_stdlib.py`) | 7.61 MiB | 311 pyc, 14/22 pyd |
+| `--trim --include asyncio` (`t_native.py`) | 8.77 MiB | 384 pyc, 20/22 pyd |
+| `--trim` (`t_threads.py`) | 7.82 MiB | 364 pyc, 15/22 pyd |
 
 ## Compatibility and interoperability
 
@@ -249,7 +251,7 @@ pass on the development machine, Windows x64):
 - `t_threads.py --trim`: trimmed build passes the full thread test.
 
 The 22 extension modules in `python/` were verified to import from memory in
-the development environment. Startup takes about 105 ms for a zstd-compressed
+the development environment. Startup takes about 100 ms for a zstd-compressed
 executable and about 50 ms uncompressed.
 
 ## Repository layout
