@@ -23,8 +23,3 @@ Desktop.ini
 .DS_Store
 .idea/
 .vscode/
-
-# --- not published yet (temporary: remove when docs/license are ready) ----
-/README.md
-/LICENSE
-/LICENSE.*
