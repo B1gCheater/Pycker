@@ -1,0 +1,13 @@
+* text=auto eol=lf
+
+*.bat text eol=crlf
+*.c text eol=lf
+*.h text eol=lf
+
+python/*.exe binary
+python/*.dll binary
+python/*.pyd binary
+python/*.zip binary
+python/*.cat binary
+
+vendor/zstd/** text eol=lf

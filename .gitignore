@@ -1,0 +1,30 @@
+# --- local agent/workspace state -----------------------------------------
+.workbuddy/
+
+# --- build outputs (objects, payloads, test binaries, stale embed copy) ---
+/build/
+
+# --- Python bytecode / caches ---------------------------------------------
+__pycache__/
+*.pyc
+*.pyo
+*.class
+.pytest_cache/
+.venv/
+venv/
+
+# --- temporary / editor / OS junk -----------------------------------------
+*.log
+*.tmp
+*~
+*.swp
+Thumbs.db
+Desktop.ini
+.DS_Store
+.idea/
+.vscode/
+
+# --- not published yet (temporary: remove when docs/license are ready) ----
+/README.md
+/LICENSE
+/LICENSE.*
