@@ -158,7 +158,7 @@ const PackEntry *pack_find_name(const char *name) {
     return NULL;
 }
 
-const PackEntry *pack_find_mod(const char *modname, int *is_pkg) {
+static const PackEntry *find_mod_kind(const char *modname, uint32_t kind, int *is_pkg) {
     char path[300];
     size_t n = strlen(modname);
     if (n == 0 || n > 200) return NULL;
@@ -169,7 +169,7 @@ const PackEntry *pack_find_mod(const char *modname, int *is_pkg) {
     memcpy(cand, path, n);
     memcpy(cand + n, "/__init__.pyc", 14);
     for (uint32_t i = 0; i < g_count; i++) {
-        if (g_entries[i].kind == PACK_KIND_PYC && name_eq_ci(&g_entries[i], cand)) {
+        if (g_entries[i].kind == kind && name_eq_ci(&g_entries[i], cand)) {
             if (is_pkg) *is_pkg = 1;
             return (const PackEntry *)&g_entries[i];
         }
@@ -178,12 +178,20 @@ const PackEntry *pack_find_mod(const char *modname, int *is_pkg) {
     memcpy(cand, path, n);
     memcpy(cand + n, ".pyc", 5);
     for (uint32_t i = 0; i < g_count; i++) {
-        if (g_entries[i].kind == PACK_KIND_PYC && name_eq_ci(&g_entries[i], cand)) {
+        if (g_entries[i].kind == kind && name_eq_ci(&g_entries[i], cand)) {
             if (is_pkg) *is_pkg = 0;
             return (const PackEntry *)&g_entries[i];
         }
     }
     return NULL;
+}
+
+const PackEntry *pack_find_mod(const char *modname, int *is_pkg) {
+    return find_mod_kind(modname, PACK_KIND_PYC, is_pkg);
+}
+
+const PackEntry *pack_find_app_mod(const char *modname, int *is_pkg) {
+    return find_mod_kind(modname, PACK_KIND_APP_MOD, is_pkg);
 }
 
 const PackEntry *pack_find_pyd(const char *modname) {

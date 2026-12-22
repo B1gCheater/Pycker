@@ -14,6 +14,7 @@ enum {
     PACK_KIND_PYD    = 3,  /* extension module, loaded on demand */
     PACK_KIND_PYC    = 4,  /* stdlib .pyc module */
     PACK_KIND_APP    = 5,  /* entry script (UTF-8 source) */
+    PACK_KIND_APP_MOD = 6, /* local application .pyc module */
 };
 
 #define PACK_ENTRY_IS_PKG 1u
@@ -44,6 +45,9 @@ const PackEntry *pack_find_name(const char *name);
 
 /* Look up a stdlib module ("json", "encodings.aliases"). */
 const PackEntry *pack_find_mod(const char *modname, int *is_pkg);
+
+/* Look up a local application module ("pkg.mod"); searched before stdlib. */
+const PackEntry *pack_find_app_mod(const char *modname, int *is_pkg);
 
 /* Look up an extension module ("_socket" -> "_socket.pyd"). */
 const PackEntry *pack_find_pyd(const char *modname);

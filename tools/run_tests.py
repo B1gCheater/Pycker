@@ -122,6 +122,46 @@ def main() -> int:
     if not ok:
         print(out[-2000:]); print(r.stderr.decode("utf-8", "replace")[-2000:]); return 1
 
+    # multi-file pure-Python applications
+    def build_extra(script: Path, exe: Path, extra: list[str]) -> None:
+        r = subprocess.run([PY, str(BUILDER), "build", str(script), "-o", str(exe), *extra],
+                           capture_output=True, text=True, env={**os.environ})
+        if r.returncode != 0:
+            print(r.stdout, r.stderr)
+            raise SystemExit(f"build failed: {script}")
+
+    def check_exe(exe: Path, expect: str) -> bool:
+        r = subprocess.run([str(exe)], capture_output=True, timeout=90)
+        out = r.stdout.decode("utf-8", "replace")
+        ok_ = r.returncode == 0 and expect in out
+        if not ok_:
+            print("rc:", r.returncode)
+            print(out[-2000:])
+            print(r.stderr.decode("utf-8", "replace")[-2000:])
+        return ok_
+
+    mex = OUT / "t_multi_app.exe"
+    build_extra(ROOT / "tests" / "multi_app" / "main.py", mex, [])
+    ok = check_exe(mex, "multi ok: util-ok 42 helper-7 7")
+    print(f"[{'PASS' if ok else 'FAIL'}] multi_app (default root)")
+    if not ok:
+        return 1
+
+    mtex = OUT / "t_multi_app_trim.exe"
+    build_extra(ROOT / "tests" / "multi_app" / "main.py", mtex, ["--trim"])
+    ok = check_exe(mtex, "multi ok: util-ok 42 helper-7 7")
+    print(f"[{'PASS' if ok else 'FAIL'}] multi_app --trim")
+    if not ok:
+        return 1
+
+    rex = OUT / "t_multi_root.exe"
+    build_extra(ROOT / "tests" / "multi_root" / "myapp" / "main.py", rex,
+                ["--root-path", str(ROOT / "tests" / "multi_root")])
+    ok = check_exe(rex, "rootpath ok: rootpkg util-ok")
+    print(f"[{'PASS' if ok else 'FAIL'}] multi_root --root-path")
+    if not ok:
+        return 1
+
     print("ALL TESTS PASSED")
     return 0
 

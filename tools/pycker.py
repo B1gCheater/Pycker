@@ -67,7 +67,7 @@ ZSTD_SOURCES = [
 DEFAULT_ZSTD_LEVEL = 10
 PAYLOAD_ALIGN = 16
 
-KIND_CORE, KIND_NATIVE, KIND_PYD, KIND_PYC, KIND_APP = 1, 2, 3, 4, 5
+KIND_CORE, KIND_NATIVE, KIND_PYD, KIND_PYC, KIND_APP, KIND_APP_MOD = 1, 2, 3, 4, 5, 6
 ENTRY_IS_PKG = 1
 
 # vcruntime140 first: python314.dll and vcruntime140_1.dll import it.
@@ -312,15 +312,20 @@ def _guard_ranges(insns: list) -> list[tuple[int, int]]:
     return ranges
 
 
-def _imports_in_code(code: types.CodeType, mod: str, is_pkg: bool,
-                     skip_guards: bool = True) -> set[str]:
-    """Module names imported by compiled bytecode (static, no execution).
+def _scan_imports(code: types.CodeType, mod: str, is_pkg: bool,
+                  skip_guards: bool = True) -> tuple[set[tuple[str, bool]], set[tuple[str, bool]]]:
+    """Static import scan of compiled bytecode (no execution).
+
+    Returns (primary, secondary), each a set of (module_name, is_relative).
+    primary holds resolved IMPORT_NAME targets; secondary holds the extra
+    submodule candidates implied by `from x import y` (x.y).
 
     Handles `import a.b`, `from x import y, z` and relative imports. When
-    skip_guards is True (stdlib modules), imports under
+    skip_guards is True (stdlib / non-entry app modules), imports under
     `if __name__ == "__main__":` / `if TYPE_CHECKING:` are ignored because that
     code does not run on import; the entry script passes skip_guards=False."""
-    out: set[str] = set()
+    primary: set[tuple[str, bool]] = set()
+    secondary: set[tuple[str, bool]] = set()
     pkg = mod if is_pkg else mod.rpartition(".")[0]
 
     def collect(co: types.CodeType, inherited_skip: list[tuple[int, int]]) -> None:
@@ -364,11 +369,12 @@ def _imports_in_code(code: types.CodeType, mod: str, is_pkg: bool,
                 else:
                     target = name
                 if target:
-                    out.add(target)
+                    is_rel = level != 0
+                    primary.add((target, is_rel))
                     if fromlist:
                         for item in fromlist:
                             if item and item != "*":
-                                out.add(target + "." + item)
+                                secondary.add((target + "." + item, is_rel))
             prev2, prev1 = prev1, ins
 
         for const in co.co_consts:
@@ -376,10 +382,155 @@ def _imports_in_code(code: types.CodeType, mod: str, is_pkg: bool,
                 collect(const, child_skip)
 
     collect(code, [])
-    return out
+    return primary, secondary
 
 
-def compute_trim_set(script: Path, includes: list[str]) -> tuple[set[str], set[str]]:
+def _imports_in_code(code: types.CodeType, mod: str, is_pkg: bool,
+                     skip_guards: bool = True) -> set[str]:
+    """Module names imported by compiled bytecode (static, no execution)."""
+    primary, secondary = _scan_imports(code, mod, is_pkg, skip_guards)
+    return {name for name, _ in primary} | {name for name, _ in secondary}
+
+
+class _NamespacePackageError(Exception):
+    pass
+
+
+def _resolve_local_module(root: Path, modname: str) -> tuple[Path, bool] | None:
+    """Resolve a dotted module name against the app root.
+
+    Returns (source_path, is_package) or None. Namespace packages (a directory
+    without __init__.py) raise _NamespacePackageError."""
+    parts = modname.split(".")
+    if not parts or any(not p or p in (".", "..") or "/" in p or "\\" in p for p in parts):
+        return None
+    cur = root
+    for i, part in enumerate(parts):
+        last = i == len(parts) - 1
+        py = cur / (part + ".py")
+        pkg_dir = cur / part
+        init = pkg_dir / "__init__.py"
+        if init.is_file():
+            if last:
+                return init, True
+            cur = pkg_dir
+            continue
+        if py.is_file():
+            if not last:
+                return None
+            return py, False
+        if pkg_dir.is_dir():
+            raise _NamespacePackageError(
+                f"namespace packages are not supported: '{modname}' resolves to directory "
+                f"{pkg_dir} without __init__.py (add __init__.py)")
+        return None
+    return None
+
+
+def _stdlib_module_index() -> dict[str, bool]:
+    """module name -> is_pkg for the pyc files inside the pinned stdlib zip."""
+    with zipfile.ZipFile(STDLIB_ZIP) as z:
+        available: dict[str, bool] = {}
+        for info in z.infolist():
+            n = info.filename
+            if not n.endswith(".pyc"):
+                continue
+            if n.endswith("/__init__.pyc"):
+                available[n[: -len("/__init__.pyc")].replace("/", ".")] = True
+            else:
+                available[n[: -len(".pyc")].replace("/", ".")] = False
+    return available
+
+
+def collect_app_modules(script: Path, root: Path) -> tuple[list[tuple[str, bool, str, bytes]], list[str]]:
+    """Discover local Python modules reachable from the entry script.
+
+    Returns (modules, warnings). Each module is (name, is_pkg, relposix, blob)
+    where blob is a fixed 16-byte header followed by marshal.dumps(code) so the
+    existing in-memory pyc loader can execute it. Output is sorted by name and
+    deterministic (no timestamps or absolute paths are embedded)."""
+    try:
+        entry_code = compile(script.read_bytes(), str(script), "exec", dont_inherit=True)
+    except SyntaxError as e:
+        raise SystemExit(f"cannot compile {script}: {e}")
+
+    stdlib_avail = _stdlib_module_index()
+    pyd_names = {p.stem for p in EMBED_DIR.glob("*.pyd")}
+    builtin_names = set(sys.builtin_module_names)
+
+    modules: dict[str, tuple[bool, str, bytes]] = {}
+    pending: list[tuple[types.CodeType, str, bool, bool, str]] = [
+        (entry_code, "__main__", False, False, script.name)]
+    warnings: set[str] = set()
+
+    def add_local(name: str, path: Path, is_pkg: bool) -> None:
+        if name in modules:
+            return
+        rel = path.relative_to(root).as_posix()
+        if "." not in name and (name in stdlib_avail or name in builtin_names or name in pyd_names):
+            raise SystemExit(
+                f"error: local module '{name}' shadows a standard library, built-in or bundled extension "
+                f"module; rename {rel} (or move it under a package)")
+        parent = name.rpartition(".")[0]
+        if parent:
+            try:
+                pres = _resolve_local_module(root, parent)
+            except _NamespacePackageError as e:
+                raise SystemExit(f"error: {e}")
+            if pres:
+                add_local(parent, pres[0], pres[1])
+        try:
+            code = compile(path.read_bytes(), rel, "exec", dont_inherit=True)
+        except SyntaxError as e:
+            raise SystemExit(f"cannot compile local module {rel}: {e}")
+        modules[name] = (is_pkg, rel, b"\0" * 16 + marshal.dumps(code))
+        pending.append((code, name, is_pkg, True, rel))
+
+    while pending:
+        code, mod, is_pkg, skip_guards, origin = pending.pop(0)
+        primary, secondary = _scan_imports(code, mod, is_pkg, skip_guards)
+        for name, is_rel in sorted(primary):
+            try:
+                local = _resolve_local_module(root, name)
+            except _NamespacePackageError as e:
+                raise SystemExit(f"error: {e}")
+            if local:
+                add_local(name, local[0], local[1])
+                continue
+            if is_rel:
+                raise SystemExit(
+                    f"error: cannot resolve relative import '{name}' in {origin} "
+                    f"under --root-path {root}")
+            top = name.split(".")[0]
+            try:
+                top_local = _resolve_local_module(root, top)
+            except _NamespacePackageError as e:
+                raise SystemExit(f"error: {e}")
+            if top_local is not None:
+                looked = " / ".join(str(root / (name.replace(".", "/") + s))
+                                    for s in (".py", "/__init__.py"))
+                raise SystemExit(
+                    f"error: local module '{name}' not found under --root-path {root} "
+                    f"(imported by {origin}; looked for {looked})")
+            if top in builtin_names or top in pyd_names or top in stdlib_avail:
+                continue
+            warnings.add(name)
+        for name, is_rel in sorted(secondary):
+            try:
+                local = _resolve_local_module(root, name)
+            except _NamespacePackageError:
+                local = None
+            if local:
+                add_local(name, local[0], local[1])
+
+    ordered = [(name, is_pkg, rel, blob)
+               for name, (is_pkg, rel, blob) in sorted(modules.items())]
+    return ordered, sorted(warnings)
+
+
+def compute_trim_set(script: Path, includes: list[str],
+                     app_modules: list[tuple[str, bool, str, bytes]] | None = None
+                     ) -> tuple[set[str], set[str]]:
     """Closure of stdlib modules statically imported by the script (+ seeds).
 
     Dependencies come from the bytecode of the pyc files inside the pinned
@@ -419,6 +570,8 @@ def compute_trim_set(script: Path, includes: list[str]) -> tuple[set[str], set[s
 
         todo = list(TRIM_SEEDS) + [m for m in includes if m]
         todo += _imports_in_code(script_code, "__main__", False, skip_guards=False)
+        for mod_name, is_pkg, _rel, blob in app_modules or ():
+            todo += _imports_in_code(marshal.loads(blob[16:]), mod_name, is_pkg, skip_guards=True)
         # every encodings module is kept, so also pull their dependencies
         # (encodings.idna -> stringprep -> unicodedata, ...)
         todo += [m for m in available if m == "encodings" or m.startswith("encodings.")]
@@ -480,13 +633,21 @@ def select_runtime(seen_modules: set[str] | None) -> tuple[list[Path], list[Path
     return pyds, natives
 
 
-def build_pack(script: Path, trim: bool = False, includes: list[str] | None = None) -> bytes:
+def build_pack(script: Path, trim: bool = False, includes: list[str] | None = None,
+               root: Path | None = None) -> bytes:
     entries: list[tuple[int, int, str, bytes]] = []
+    root = (root or script.parent).resolve()
+    app_modules, warnings = collect_app_modules(script, root)
+    for w in warnings:
+        log(f"warning: unresolved import: {w} (not in app root, stdlib, builtins or bundled pyd)")
+    if app_modules:
+        log(f"app: {len(app_modules)} local module(s) from {root}: "
+            f"{', '.join(m[0] for m in app_modules)}")
 
     keep = None
     seen = None
     if trim:
-        keep, seen = compute_trim_set(script, includes or [])
+        keep, seen = compute_trim_set(script, includes or [], app_modules)
     pyds, natives = select_runtime(seen)
 
     for name in CORE_DLLS:
@@ -501,6 +662,9 @@ def build_pack(script: Path, trim: bool = False, includes: list[str] | None = No
             f"pyd: {', '.join(p.name for p in pyds) or 'none'}")
 
     entries.append((KIND_APP, 0, script.name, script.read_bytes()))
+    for mod_name, is_pkg, _rel, blob in app_modules:
+        ent_name = mod_name.replace(".", "/") + ("/__init__.pyc" if is_pkg else ".pyc")
+        entries.append((KIND_APP_MOD, ENTRY_IS_PKG if is_pkg else 0, ent_name, blob))
 
     pyc_count = 0
     for name, data in iter_stdlib_pyc():
@@ -519,7 +683,8 @@ def build_pack(script: Path, trim: bool = False, includes: list[str] | None = No
         out += struct.pack("<IIIIQ", kind, flags, len(nb), 0, len(data))
         out += nb
         out += data
-    log(f"pack: {len(entries)} entries ({pyc_count} stdlib pyc), {len(out) / 1048576:.2f} MiB")
+    log(f"pack: {len(entries)} entries ({pyc_count} stdlib pyc, {len(app_modules)} app pyc), "
+        f"{len(out) / 1048576:.2f} MiB")
     return bytes(out)
 
 
@@ -555,9 +720,19 @@ def cmd_build(args) -> int:
     if not script.is_file():
         raise SystemExit(f"script not found: {script}")
     out = Path(args.output).resolve()
+    if args.root_path is not None:
+        root = Path(args.root_path).resolve()
+        if not root.is_dir():
+            raise SystemExit(
+                f"--root-path expects a directory, got: {args.root_path}\n"
+                "the entry script is specified positionally: pycker build <entry.py> -o <out.exe>")
+    else:
+        root = script.parent.resolve()
     prepare_embed()
     objs = compile_stub_objects(force=args.force_stub)
-    inner = build_pack(script, trim=args.trim, includes=[m.strip() for m in (args.include or "").split(",") if m.strip()])
+    inner = build_pack(script, trim=args.trim,
+                       includes=[m.strip() for m in (args.include or "").split(",") if m.strip()],
+                       root=root)
     level = None if args.no_compress else args.zstd_level
     payload = make_container(inner, level)
     pobj = build_payload_object(payload, tag="pyck")
@@ -585,6 +760,8 @@ def main() -> int:
     p2.add_argument("--trim", action="store_true",
                     help="keep only the stdlib modules statically reachable from the script (all codecs are kept)")
     p2.add_argument("--include", default="", help="comma separated extra stdlib modules to keep (with --trim)")
+    p2.add_argument("--root-path", default=None, metavar="DIR",
+                    help="root directory used to resolve local Python modules (default: directory of the entry script)")
     p2.set_defaults(func=cmd_build)
     args = ap.parse_args()
     return args.func(args)

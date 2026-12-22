@@ -76,6 +76,7 @@ typedef struct {
 
 static PyApi api;
 static void *g_pybase;
+static char *g_exe_dir;
 static int g_verbose;
 
 static void *resolve_sym(const char *name, int *missing) {
@@ -175,7 +176,7 @@ static const char kBootstrapSrc[] =
 "        code = marshal.loads(self.data[16:])\n"
 "        module.__file__ = self.filename\n"
 "        if self.is_pkg:\n"
-"            module.__path__ = [self.filename.rsplit('/', 1)[0]]\n"
+"            module.__path__ = [self.filename.replace('\\\\', '/').rsplit('/', 1)[0]]\n"
 "        exec(code, module.__dict__)\n"
 "    def is_package(self, fullname):\n"
 "        return self.is_pkg\n"
@@ -222,14 +223,31 @@ static PyObject *pp_lookup(PyObject *self, PyObject *arg) {
     if (!name) return NULL;
 
     int is_pkg = 0;
-    const PackEntry *e = pack_find_mod(name, &is_pkg);
+    const PackEntry *e = pack_find_app_mod(name, &is_pkg);
+    int is_app = (e != NULL);
+    if (!e) e = pack_find_mod(name, &is_pkg);
     int kind;
-    char fname[600];
+    char fname[1400];
     if (e) {
         kind = 1;
         int n = (int)e->name_len - 4; /* strip ".pyc" */
         if (n < 0) n = 0;
-        _snprintf(fname, sizeof(fname), "<pycker>/Lib/%.*s", n, e->name);
+        if (is_app) {
+            char rel[300];
+            int rn = n;
+            if (rn > (int)sizeof(rel) - 1) rn = (int)sizeof(rel) - 1;
+            for (int i = 0; i < rn; i++) {
+                char c = e->name[i];
+                rel[i] = (c == '/') ? '\\' : c;
+            }
+            rel[rn] = 0;
+            if (g_exe_dir)
+                _snprintf(fname, sizeof(fname), "%s\\%s.py", g_exe_dir, rel);
+            else
+                _snprintf(fname, sizeof(fname), "<pycker>/app/%s.py", rel);
+        } else {
+            _snprintf(fname, sizeof(fname), "<pycker>/Lib/%.*s", n, e->name);
+        }
         fname[sizeof(fname) - 1] = 0;
     } else {
         e = pack_find_pyd(name);
@@ -446,6 +464,11 @@ static void print_pystatus(const char *what, PyStatus st) {
 int pyhost_start(const wchar_t *exe_path, int argc, wchar_t **argv) {
     const char *v = getenv("PYCKER_VERBOSE");
     g_verbose = (v && *v && *v != '0');
+
+    {
+        wchar_t dir[MAX_PATH];
+        if (get_exe_dir_w(dir, MAX_PATH)) g_exe_dir = wide_to_utf8(dir);
+    }
 
     g_pybase = mm_get_or_load("python314.dll");
     if (!g_pybase) {

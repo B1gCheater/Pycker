@@ -12,12 +12,14 @@ a temporary directory, and the stub never reads its own executable.
 Unlike PyInstaller's onefile bootloader, there is no extraction stage: the
 runtime and all dependencies run directly from memory.
 
-> Status: pre-1.0, under active development. The current scope is single-file
-> scripts using the Python standard library on Windows x64.
+> Status: pre-1.0, under active development. The current scope is pure-Python
+> programs (an entry script plus local `.py` modules and the standard library)
+> on Windows x64.
 
 ## Highlights
 
-- **Single EXE output**: one `.py` script and the runtime become one PE file.
+- **Single EXE output**: an entry script, optional local pure-Python modules
+  and the runtime become one PE file.
 - **No files written to disk**: no temp directory, no side-by-side runtime,
   no writes next to the executable.
 - **Self-contained input**: the stub locates the embedded payload through
@@ -79,6 +81,7 @@ pycker.bat build <script.py> -o <output.exe> [options]
 | `--no-compress` | Embed the raw inner pack (legacy path, about 28 MiB for the full runtime). |
 | `--trim` | Keep only standard-library modules reachable from the script (see [Trimming](#trimming)). |
 | `--include <a,b>` | Extra standard-library modules to keep with `--trim` (comma separated, spaces are trimmed). |
+| `--root-path <DIR>` | Root directory for resolving local Python modules (default: the directory containing the entry script). Must be a directory. |
 | `--force-stub` | Rebuild all stub/zstd objects regardless of timestamps. |
 | `--force` (`stub` only) | Same forced rebuild for the `stub` subcommand. |
 
@@ -89,19 +92,85 @@ pycker.bat build examples\hello.py -o build\out\hello.exe --trim
 pycker.bat build examples\hello.py -o build\out\hello.exe --trim --include multiprocessing,unittest
 pycker.bat build examples\hello.py -o build\out\hello.exe --zstd-level 22
 pycker.bat build examples\hello.py -o build\out\hello.exe --no-compress
+
+:: Multi-file app: default root is the directory of the entry script
+pycker.bat build tests\multi_app\main.py -o build\out\multi.exe
+:: Entry inside a package that imports via the project root
+pycker.bat build tests\multi_root\myapp\main.py -o build\out\rootpath.exe --root-path tests\multi_root
 ```
 
 `--trim` analyzes the pyc files in the pinned runtime and therefore requires the
 matching Python 3.14 interpreter; use `pycker.bat` (or `python\python.exe`).
 Running `--trim` under another interpreter fails with a clear error.
 
+## Multi-file applications
+
+Pycker supports pure-Python multi-file programs by statically tracing imports
+from the entry script and packing the reachable local modules into the same
+in-memory container as the standard library. No files are extracted; every
+local module is compiled to bytecode at build time and loaded by the existing
+memory importer.
+
+```
+my_app/
+  main.py        (entry, positional argument)
+  util.py
+  pkg/
+    __init__.py
+    mod.py
+```
+
+```bat
+:: Default root = directory of main.py (my_app\): import util, from pkg import mod
+pycker.bat build my_app\main.py -o build\out\app.exe
+
+:: Entry inside a package that imports through the project root:
+::   main.py: from myapp import util
+pycker.bat build project\myapp\main.py -o build\out\app.exe --root-path project
+```
+
+The v1 application contract:
+
+- The entry script is always the positional argument. `--root-path` only sets
+  the directory used to resolve local modules; if omitted, it defaults to the
+  directory containing the entry script.
+- A local module `name` resolves to `<root>\name.py`; a package `pkg` requires
+  `<root>\pkg\__init__.py`. Dotted names map to subdirectories
+  (`pkg.mod` -> `<root>\pkg\mod.py`). Relative imports inside packages work.
+- Only modules reachable from the entry script's static imports are packed;
+  local modules are scanned recursively (their own imports are followed, and
+  imports inside `if __name__ == "__main__":` are ignored for non-entry
+  modules, matching Python semantics).
+- A local top-level module that shadows a standard-library, built-in or bundled
+  extension module is a build error (rename it or move it under a package).
+- An unresolved relative import or a missing submodule of an existing local
+  package is a build error. Any other unresolved absolute import produces a
+  `warning: unresolved import: ...` log line (for example an unsupported
+  third-party module or optional dependency) and is not packed.
+- Dynamic local imports (`importlib.import_module(variable)`, plugin or
+  entry-point discovery) are not detected; there is no `--include-local` option
+  in this version.
+- Namespace packages (directories without `__init__.py`), data files/resources
+  and third-party packages are not supported.
+- Local modules are exposed to the runtime as `kind=APP_MOD` entries in the
+  container and are looked up before standard-library modules.
+  `__file__` is a virtual path such as `<exe_dir>\pkg\mod.py`, and package
+  `__path__` is derived from it.
+
+With `--trim`, the standard-library imports of every reachable local module
+feed into the same closure as the entry script, so stdlib and pyd/native-DLL
+selection remain deterministic and minimal. Local module code objects are
+compiled with deterministic relative filenames and a fixed 16-byte header (no
+timestamps, no absolute build paths).
+
 ## How it works
 
 ### Build pipeline
 
 1. Collect the runtime (`python314.dll`, `vcruntime140*.dll`, native DLLs,
-   22 `.pyd` extensions and 555 standard-library `.pyc` files) plus the entry
-   script into an inner `PYCK` v1 container.
+   22 `.pyd` extensions and 555 standard-library `.pyc` files), the entry
+   script and the reachable local application modules into an inner `PYCK` v1
+   container (`APP_MOD` entries for local modules).
 2. Compress the inner container as one zstd frame and prefix a 48-byte `PZCK`
    v2 header (raw size, compressed size, codec).
 3. Write the payload to `build/obj/payload/pyck.bin`, generate a tiny assembly
@@ -123,9 +192,11 @@ Running `--trim` under another interpreter fails with a clear error.
    `write_bytecode=0`, empty module search path).
 4. The builtin `encodings` shim installs `_MemoryFinder` as the first
    `sys.meta_path` entry and executes the real `encodings/__init__.pyc`.
-5. All standard-library imports are served from memory:
+5. All imports are served from memory by `_MemoryFinder`: local application
+   modules (`APP_MOD`) are looked up first, then standard-library entries:
    - `.pyc`: `marshal.loads(data[16:])` and `exec` with virtual filenames such
-     as `<pycker>/Lib/collections/__init__.pyc`;
+     as `<pycker>/Lib/collections/__init__.pyc` (or `<exe_dir>\pkg\mod.py` for
+     local `APP_MOD` modules);
    - `.pyd`: manual PE mapping followed by the module's `PyInit_<name>` and
      multi-phase or single-phase initialization.
 6. The embedded script is compiled and executed as `__main__` with
@@ -169,7 +240,8 @@ Inner pack ("PYCK", version 1):
 
 Kinds: CORE (vcruntime140*, python314.dll), NATIVE (libffi-8, libcrypto-3,
 libssl-3, sqlite3), PYD (22), PYC (555 standard-library modules), APP (entry
-script source). `--no-compress` embeds the inner "PYCK" container directly.
+script source), APP_MOD (local application modules). `--no-compress` embeds the
+inner "PYCK" container directly.
 ```
 
 ## Trimming
@@ -204,6 +276,7 @@ Measured sizes with the full standard library:
 | `--trim` (`t_stdlib.py`) | 7.61 MiB | 311 pyc, 14/22 pyd |
 | `--trim --include asyncio` (`t_native.py`) | 8.77 MiB | 384 pyc, 20/22 pyd |
 | `--trim` (`t_threads.py`) | 7.82 MiB | 364 pyc, 15/22 pyd |
+| `--trim` (`multi_app`, 4 local modules) | 7.26 MiB | 286 pyc + 4 app pyc, 9/22 pyd |
 
 ## Compatibility and interoperability
 
@@ -228,7 +301,7 @@ Measured sizes with the full standard library:
 
 ## Verified test coverage
 
-`python\python.exe tools\run_tests.py` runs the end-to-end suite (all 11 checks
+`python\python.exe tools\run_tests.py` runs the end-to-end suite (all 14 checks
 pass on the development machine, Windows x64):
 
 - `hello.py` basics: version `3.14.11`, `sys.path == []`, `__file__` absent.
@@ -249,6 +322,11 @@ pass on the development machine, Windows x64):
   `KeyboardInterrupt`, and no files created next to the executable or in
   `TEMP`/`TMP`; also executes from a fresh directory with a different `cwd`.
 - `t_threads.py --trim`: trimmed build passes the full thread test.
+- `multi_app` (default root): sibling module `util`, package `pkg` with
+  relative import (`from . import helper`) and `from pkg.helper import VALUE`;
+  built both with the full runtime and with `--trim`.
+- `multi_root --root-path`: entry inside `myapp\`, imports `from myapp import
+  util` resolved against the explicit project root.
 
 The 22 extension modules in `python/` were verified to import from memory in
 the development environment. Startup takes about 100 ms for a zstd-compressed
@@ -268,7 +346,7 @@ Pycker/
 |-- tools/
 |   |-- pycker.py              Builder: compile stub+zstd, collect runtime, compress, embed, link
 |   `-- run_tests.py           End-to-end test runner
-|-- tests/                     Test scripts and tests\loader.py shellcode loader
+|-- tests/                     Test scripts, multi-file fixtures and tests\loader.py shellcode loader
 |-- examples/                  Example scripts
 |-- vendor/
 |   |-- cpython314/include/    CPython 3.14 headers (struct layouts/constants only)
@@ -288,9 +366,10 @@ Debug environment variables for the stub:
 
 ## Limitations and known issues
 
-- **Single-file, standard library only**: one entry `.py` script; there is no
-  support for bundling additional application modules, third-party packages,
-  data files or resources yet.
+- **Pure Python only**: the standard library plus local `.py` modules/regular
+  packages under the root. No third-party packages, data files/resources,
+  namespace packages (directories need `__init__.py`) or dynamic local imports
+  yet (only statically reachable imports are packed).
 - **Pinned runtime**: CPython 3.14.11 on Windows x64 only. Other Python
   versions or architectures require rebuilding the stub against matching
   headers and blobs.
@@ -302,9 +381,10 @@ Debug environment variables for the stub:
   and are not supported.
 - **Empty `sys.path`**: modules next to the executable are not importable until
   the script appends to `sys.path` itself.
-- **`__file__` is virtual**: it points to `<exe_dir>\<script>.py`, which does
-  not exist on disk; tracebacks show file names and line numbers but no source
-  lines for packed standard-library and entry-script code.
+- **`__file__` is virtual**: it points to `<exe_dir>\<script>.py` (or
+  `<exe_dir>\<pkg>\<mod>.py` for local modules), which does not exist on disk;
+  tracebacks show file names and line numbers but no source lines for packed
+  standard-library, local-module and entry-script code.
 - **No encryption or obfuscation**: the payload is zstd-compressed, not
   encrypted; the full runtime is decompressed in memory (about 28 MiB for an
   untrimmed build).
