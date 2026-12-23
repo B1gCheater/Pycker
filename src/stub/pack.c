@@ -2,9 +2,25 @@
 #include "pack.h"
 #include <windows.h>
 #include <zstd.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+static char g_last_error[512];
+
+static void pack_err(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(g_last_error, sizeof(g_last_error), fmt, ap);
+    va_end(ap);
+    g_last_error[sizeof(g_last_error) - 1] = 0;
+    fprintf(stderr, "%s\n", g_last_error);
+}
+
+const char *pack_last_error(void) {
+    return g_last_error;
+}
 
 typedef struct {
     uint32_t kind;
@@ -40,14 +56,29 @@ static int name_eq_ci(const Entry *e, const char *s) {
 }
 
 int pack_open(const uint8_t *base, size_t len) {
-    if (!base || len < 32) return -1;
-    if (rd32(base) != PACK_MAGIC) return -1;
-    if (rd32(base + 4) != PACK_VERSION) return -1;
+    if (!base || len < 32) {
+        pack_err("pycker: inner container too short");
+        return -1;
+    }
+    if (rd32(base) != PACK_MAGIC) {
+        pack_err("pycker: bad inner magic (expected PYCK)");
+        return -1;
+    }
+    if (rd32(base + 4) != PACK_VERSION) {
+        pack_err("pycker: unsupported inner version %u", rd32(base + 4));
+        return -1;
+    }
     uint32_t count = rd32(base + 12);
-    if (count == 0 || count > 4096) return -1;
+    if (count == 0 || count > 4096) {
+        pack_err("pycker: bad entry count %u", count);
+        return -1;
+    }
 
     Entry *ents = (Entry *)calloc(count, sizeof(Entry));
-    if (!ents) return -1;
+    if (!ents) {
+        pack_err("pycker: out of memory for %u entries", count);
+        return -1;
+    }
 
     size_t off = 32;
     for (uint32_t i = 0; i < count; i++) {
@@ -73,6 +104,7 @@ int pack_open(const uint8_t *base, size_t len) {
     g_count = count;
     return 0;
 bad:
+    pack_err("pycker: malformed inner container (entry %u)", (unsigned)0);
     for (uint32_t i = 0; i < count; i++) free(ents[i].name);
     free(ents);
     return -1;
@@ -90,7 +122,10 @@ const PackEntry *pack_entry(uint32_t i) {
 static uint8_t *g_decompressed;
 
 int pack_load(const uint8_t *section, size_t len) {
-    if (!section || len < 8) return -1;
+    if (!section || len < 8) {
+        pack_err("pycker: pack payload too short");
+        return -1;
+    }
 
     /* legacy / --no-compress: inner pack directly in the .pyck section */
     if (memcmp(section, "PYCK", 4) == 0) {
@@ -98,10 +133,13 @@ int pack_load(const uint8_t *section, size_t len) {
     }
 
     if (memcmp(section, "PZCK", 4) != 0) {
-        fprintf(stderr, "pycker: bad pack magic\n");
+        pack_err("pycker: bad pack magic");
         return -1;
     }
-    if (len < OUTER_HEADER_SIZE) return -1;
+    if (len < OUTER_HEADER_SIZE) {
+        pack_err("pycker: truncated pack header");
+        return -1;
+    }
     uint32_t version = rd32(section + 4);
     uint32_t codec = rd32(section + 8);
     uint32_t flags = rd32(section + 12);
@@ -109,13 +147,13 @@ int pack_load(const uint8_t *section, size_t len) {
     uint64_t comp_size = rd64(section + 24);
     (void)flags;
     if (version != 2) {
-        fprintf(stderr, "pycker: unsupported pack version %u\n", version);
+        pack_err("pycker: unsupported pack version %u", version);
         return -1;
     }
     const uint8_t *payload = section + OUTER_HEADER_SIZE;
     if (comp_size > len - OUTER_HEADER_SIZE || raw_size == 0 || raw_size > (1ull << 32)) {
-        fprintf(stderr, "pycker: corrupt pack header (raw=%llu comp=%llu)\n",
-                (unsigned long long)raw_size, (unsigned long long)comp_size);
+        pack_err("pycker: corrupt pack header (raw=%llu comp=%llu)",
+                 (unsigned long long)raw_size, (unsigned long long)comp_size);
         return -1;
     }
 
@@ -125,17 +163,17 @@ int pack_load(const uint8_t *section, size_t len) {
     if (codec == 1) {
         uint8_t *dst = (uint8_t *)VirtualAlloc(NULL, (SIZE_T)raw_size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
         if (!dst) {
-            fprintf(stderr, "pycker: cannot allocate %llu bytes for pack\n", (unsigned long long)raw_size);
+            pack_err("pycker: cannot allocate %llu bytes for pack", (unsigned long long)raw_size);
             return -1;
         }
         size_t r = ZSTD_decompress(dst, (size_t)raw_size, payload, (size_t)comp_size);
         if (ZSTD_isError(r)) {
-            fprintf(stderr, "pycker: zstd decompress failed: %s\n", ZSTD_getErrorName(r));
+            pack_err("pycker: zstd decompress failed: %s", ZSTD_getErrorName(r));
             VirtualFree(dst, 0, MEM_RELEASE);
             return -1;
         }
         if (r != (size_t)raw_size) {
-            fprintf(stderr, "pycker: zstd size mismatch (%zu != %llu)\n", r, (unsigned long long)raw_size);
+            pack_err("pycker: zstd size mismatch (%zu != %llu)", r, (unsigned long long)raw_size);
             VirtualFree(dst, 0, MEM_RELEASE);
             return -1;
         }
@@ -147,7 +185,7 @@ int pack_load(const uint8_t *section, size_t len) {
         VirtualProtect(dst, (SIZE_T)raw_size, PAGE_READONLY, &old_prot);
         return 0;
     }
-    fprintf(stderr, "pycker: unsupported pack codec %u\n", codec);
+    pack_err("pycker: unsupported pack codec %u", codec);
     return -1;
 }
 

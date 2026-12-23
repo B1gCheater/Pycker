@@ -37,6 +37,9 @@ int pack_load(const uint8_t *section, size_t len);
 /* Parse an inner, uncompressed pack blob. Returns 0 on success, -1 on error. */
 int pack_open(const uint8_t *base, size_t len);
 
+/* Human readable description of the last pack error (never NULL). */
+const char *pack_last_error(void);
+
 uint32_t pack_count(void);
 const PackEntry *pack_entry(uint32_t i);
 

@@ -28,8 +28,10 @@ from __future__ import annotations
 
 import argparse
 import dis
+import hashlib
 import marshal
 import os
+import shutil
 import struct
 import subprocess
 import sys
@@ -38,6 +40,23 @@ import types
 import zipfile
 from pathlib import Path
 
+# Never try to write __pycache__ next to the builder: the install directory may
+# be read-only (e.g. C:\Program Files\Pycker).
+sys.dont_write_bytecode = True
+
+# The portable interpreter (python\python.exe) ships a python314._pth file,
+# which disables the "script directory goes on sys.path" rule. Add our own
+# directory explicitly so sibling modules (pycker_res) import under both the
+# embeddable runtime and a regular Python installation.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from pycker_res import (
+    CODEPAGE_UNICODE, LANG_EN_US, RT_GROUP_ICON, RT_ICON, RT_MANIFEST, RT_VERSION,
+    ResourceError, ResourceFile, build_version_info, extract_icon_images,
+    images_to_group, load_icon_images, make_manifest, parse_version, read_manifest,
+    read_version_info,
+)
+
 ROOT = Path(__file__).resolve().parent.parent
 # Portable embeddable CPython runtime (extracted from python-3.14.11-embed-amd64.zip
 # into the repo's "python" directory). This is also the interpreter that should
@@ -45,9 +64,55 @@ ROOT = Path(__file__).resolve().parent.parent
 EMBED_DIR = ROOT / "python"
 STDLIB_ZIP = EMBED_DIR / "python314.zip"
 RUNTIME_PY = (3, 14)
-OBJ_DIR = ROOT / "build" / "obj"
+
+
+def _writable_dir(path: Path) -> bool:
+    """True when files can really be created in `path` (directory ACLs, not
+    just the read-only attribute, count on Windows)."""
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+        probe = path / f".pycker-write-test-{os.getpid()}"
+        probe.write_bytes(b"")
+        probe.unlink()
+        return True
+    except OSError:
+        return False
+
+
+def _pick_build_dir() -> Path:
+    """Writable directory for intermediates (stub objects, payload, resources).
+
+    1. PYCKER_BUILD_DIR when set (relative paths resolve against the cwd);
+    2. <install>/build when writable (development checkout);
+    3. %LOCALAPPDATA%/Pycker/build-<hash of install dir>, so an install in a
+       read-only location such as C:\\Program Files still builds.
+
+    Final outputs (-o) always go where the user asked; they are never placed
+    here."""
+    env = os.environ.get("PYCKER_BUILD_DIR")
+    if env:
+        p = Path(env).expanduser()
+        p = (p if p.is_absolute() else Path.cwd() / p).resolve()
+        if not _writable_dir(p):
+            raise SystemExit(f"PYCKER_BUILD_DIR is not a writable directory: {p}")
+        return p
+    local = ROOT / "build"
+    if _writable_dir(local):
+        return local
+    tag = hashlib.sha1(str(ROOT).lower().encode("utf-8")).hexdigest()[:8]
+    base = os.environ.get("LOCALAPPDATA")
+    cache = (Path(base) if base else Path.home() / "AppData" / "Local") / "Pycker" / f"build-{tag}"
+    if not _writable_dir(cache):
+        raise SystemExit(
+            f"cannot write build intermediates: {local} is not writable and neither is {cache};\n"
+            "set PYCKER_BUILD_DIR to a writable directory")
+    return cache
+
+
+BUILD_DIR = _pick_build_dir()
+OBJ_DIR = BUILD_DIR / "obj"
 PAYLOAD_DIR = OBJ_DIR / "payload"
-STUB_EXE = ROOT / "build" / "pycker_stub.exe"
+STUB_EXE = BUILD_DIR / "pycker_stub.exe"
 STUB_SRC_DIR = ROOT / "src" / "stub"
 STUB_SOURCES = ["main.c", "mm.c", "pack.c", "pyhost.c"]
 PY_INCLUDE = ROOT / "vendor" / "cpython314" / "include"
@@ -82,13 +147,24 @@ def log(msg: str) -> None:
 
 
 def find_gcc() -> str:
+    """Locate gcc through environment configuration only (no hard-coded paths):
+
+    1. PYCKER_GCC, when set, must point to an existing gcc.exe (it wins, so a
+       wrong value is an error rather than a silent fallback);
+    2. otherwise `gcc` is looked up on PATH, where MinGW-w64 installers put it."""
     env = os.environ.get("PYCKER_GCC")
-    if env and Path(env).exists():
-        return env
-    for cand in (r"C:\software\gcc\bin\gcc.exe", r"C:\msys64\mingw64\bin\gcc.exe"):
-        if Path(cand).exists():
-            return cand
-    return "gcc"
+    if env:
+        p = Path(env).expanduser()
+        if not p.is_file():
+            raise SystemExit(f"PYCKER_GCC does not point to an existing file: {env}")
+        return str(p.resolve())
+    found = shutil.which("gcc")
+    if found:
+        return str(Path(found).resolve())
+    raise SystemExit(
+        "gcc not found: add your mingw-w64 bin directory to PATH, or set PYCKER_GCC "
+        "to the full path of gcc.exe, e.g.\n"
+        r"  set PYCKER_GCC=C:\mingw64\bin\gcc.exe")
 
 
 def _newest(paths) -> float:
@@ -179,11 +255,154 @@ def build_payload_object(payload: bytes, tag: str = "pyck", force: bool = False)
     return obj_path
 
 
-def link_exe(objs: list[Path], out: Path) -> None:
+def find_windres() -> str:
+    """windres from PYCKER_WINDRES, or the windres.exe next to the gcc in use
+    (binutils ships with the same mingw-w64 toolchain), or from PATH."""
+    env = os.environ.get("PYCKER_WINDRES")
+    if env:
+        p = Path(env).expanduser()
+        if not p.is_file():
+            raise SystemExit(f"PYCKER_WINDRES does not point to an existing file: {env}")
+        return str(p.resolve())
+    cand = Path(find_gcc()).with_name("windres.exe")
+    if cand.is_file():
+        return str(cand)
+    found = shutil.which("windres")
+    if found:
+        return str(Path(found).resolve())
+    raise SystemExit(
+        f"windres.exe not found next to gcc ({cand}) and not on PATH;\n"
+        "install binutils with your toolchain or set PYCKER_WINDRES to windres.exe")
+
+
+def res_to_coff(res_data: bytes) -> Path:
+    """Turn our binary .res into a COFF object with a .rsrc section.
+
+    windres is used only as a binary .res -> COFF format converter (-J res),
+    never as an .rc parser: unicode strings generated by pycker_res pass
+    through byte for byte and no rc.exe / SDK is needed."""
+    d = OBJ_DIR / "res"
+    d.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256(res_data).hexdigest()[:12]
+    res_path = d / f"res-{digest}.res"
+    obj_path = d / f"res-{digest}.o"
+    if not res_path.exists() or res_path.read_bytes() != res_data:
+        res_path.write_bytes(res_data)
+    if not obj_path.exists() or obj_path.stat().st_mtime < res_path.stat().st_mtime:
+        _run([find_windres(), "-J", "res", "-O", "coff", str(res_path), "-o", str(obj_path)],
+             f"convert {res_path.name} to COFF")
+    return obj_path
+
+
+# CLI flag -> VERSIONINFO StringFileInfo key
+VERSION_FIELDS = {
+    "company": "CompanyName",
+    "product": "ProductName",
+    "description": "FileDescription",
+    "copyright": "LegalCopyright",
+    "comments": "Comments",
+    "internal_name": "InternalName",
+    "original_filename": "OriginalFilename",
+}
+
+
+def _manifest_identity(stem: str) -> str:
+    safe = "".join(c if (c.isascii() and (c.isalnum() or c in "._-")) else "_" for c in stem) or "App"
+    if safe[0].isdigit():
+        safe = "App" + safe
+    return "Pycker." + safe
+
+
+def build_resource_blob(args, out: Path) -> bytes | None:
+    """Build the binary .res for --icon / version fields / manifest / --clone.
+    Returns None when no resource was requested. Raises ResourceError on bad input."""
+    icon_images = None
+    version = None      # dict: file_version, product_version, strings, lang, codepage
+    manifest = None
+
+    if args.clone:
+        src = Path(args.clone).expanduser().resolve()
+        if not src.is_file():
+            raise ResourceError(f"--clone: file not found: {args.clone}")
+        version = read_version_info(src)
+        icon_images = extract_icon_images(src)
+        manifest = read_manifest(src)
+        if version:
+            log(f"clone: version info from {src.name} ({version['block']}, {len(version['strings'])} field(s))")
+        if icon_images:
+            log(f"clone: icon from {src.name} ({len(icon_images)} image(s))")
+        if manifest:
+            log(f"clone: manifest from {src.name} ({len(manifest)} bytes)")
+
+    if args.icon is not None:
+        icon_images = load_icon_images(Path(args.icon).expanduser().resolve())
+        log(f"icon: {args.icon} ({len(icon_images)} image(s))")
+
+    if args.manifest is not None and (args.uac is not None or args.require_admin):
+        raise ResourceError("--manifest cannot be combined with --uac/--require-admin (a manifest is already given)")
+    if args.require_admin and args.uac not in (None, "requireAdministrator"):
+        raise ResourceError(f"--require-admin conflicts with --uac {args.uac}")
+    if args.manifest is not None:
+        mp = Path(args.manifest).expanduser().resolve()
+        if not mp.is_file():
+            raise ResourceError(f"--manifest: file not found: {args.manifest}")
+        manifest = mp.read_bytes()
+        if not manifest.strip():
+            raise ResourceError(f"--manifest: {mp} is empty")
+        log(f"manifest: {mp.name} ({len(manifest)} bytes)")
+    elif args.uac is not None or args.require_admin:
+        level = "requireAdministrator" if args.require_admin else args.uac
+        manifest = make_manifest(level, _manifest_identity(out.stem))
+        log(f"manifest: generated (requestedExecutionLevel={level})")
+
+    explicit_overrides = {k: getattr(args, k) for k in VERSION_FIELDS if getattr(args, k) is not None}
+    has_version_flags = bool(explicit_overrides or args.file_version is not None or args.product_version is not None)
+    if version is None and has_version_flags:
+        # product version defaults to the file version when not given
+        version = {"file_version": (1, 0, 0, 0), "product_version": None,
+                   "strings": {}, "lang": LANG_EN_US, "codepage": CODEPAGE_UNICODE}
+
+    version_bytes = None
+    lang = LANG_EN_US
+    if version is not None:
+        strings = dict(version.get("strings") or {})
+        for flag, vfield in VERSION_FIELDS.items():
+            if getattr(args, flag) is not None:
+                strings[vfield] = getattr(args, flag)
+        fv = parse_version(args.file_version) if args.file_version is not None else (version.get("file_version") or (1, 0, 0, 0))
+        pv = parse_version(args.product_version) if args.product_version is not None else (version.get("product_version") or fv)
+        if args.file_version is not None or not strings.get("FileVersion"):
+            strings["FileVersion"] = ".".join(str(n) for n in fv)
+        if args.product_version is not None or not strings.get("ProductVersion"):
+            strings["ProductVersion"] = ".".join(str(n) for n in pv)
+        if not strings.get("OriginalFilename"):
+            strings["OriginalFilename"] = out.name
+        if not strings.get("InternalName"):
+            strings["InternalName"] = Path(strings["OriginalFilename"]).stem or out.stem
+        lang = int(version.get("lang", LANG_EN_US))
+        codepage = int(version.get("codepage", CODEPAGE_UNICODE))
+        version_bytes = build_version_info(fv, pv, strings, lang, codepage)
+        log(f"version: {'.'.join(str(n) for n in fv)} / {'.'.join(str(n) for n in pv)}, "
+            f"{sum(1 for v in strings.values() if v)} field(s), block {lang:04X}{codepage:04X}")
+
+    res = ResourceFile()
+    if icon_images:
+        for i, img in enumerate(icon_images, start=1):
+            res.add(RT_ICON, i, img[6])
+        res.add(RT_GROUP_ICON, 1, images_to_group(icon_images))
+    if version_bytes is not None:
+        res.add(RT_VERSION, 1, version_bytes, lang=lang)
+    if manifest is not None:
+        res.add(RT_MANIFEST, 1, manifest)
+    return res.to_bytes() if len(res) else None
+
+
+def link_exe(objs: list[Path], out: Path, noconsole: bool = False) -> None:
     gcc = find_gcc()
     out.parent.mkdir(parents=True, exist_ok=True)
+    extra = ["-Wl,--subsystem,windows"] if noconsole else []
     cmd = [gcc, "-s", "-municode", *[str(o) for o in objs], "-o", str(out),
-           "-Wl,--dynamicbase,--nxcompat"]
+           "-Wl,--dynamicbase,--nxcompat", *extra]
     # retry briefly: an exe from a just-finished test run may still be locked
     for attempt in range(10):
         r = subprocess.run(cmd, capture_output=True, text=True)
@@ -226,6 +445,12 @@ TRIM_SEEDS = [
     "contextlib", "reprlib", "tokenize", "token", "re", "importlib", "importlib.abc",
     "importlib.machinery", "importlib.util", "_colorize",
 ]
+
+# Modules imported from C code (not visible in bytecode) when a given package is
+# in use. _ctypes imports ctypes._layout when Structure subclasses are defined.
+C_DYNAMIC_IMPORTS = {
+    "ctypes": ("ctypes._layout",),
+}
 
 
 def pe_imports(path: Path) -> list[str]:
@@ -410,15 +635,23 @@ def _resolve_local_module(root: Path, modname: str) -> tuple[Path, bool] | None:
         py = cur / (part + ".py")
         pkg_dir = cur / part
         init = pkg_dir / "__init__.py"
-        if init.is_file():
-            if last:
+        if last:
+            # matches CPython's FileFinder: a source file wins over a package
+            if py.is_file():
+                return py, False
+            if init.is_file():
                 return init, True
+            if pkg_dir.is_dir():
+                raise _NamespacePackageError(
+                    f"namespace packages are not supported: '{modname}' resolves to directory "
+                    f"{pkg_dir} without __init__.py (add __init__.py)")
+            return None
+        # intermediate part: only a package can be traversed
+        if py.is_file():
+            return None
+        if init.is_file():
             cur = pkg_dir
             continue
-        if py.is_file():
-            if not last:
-                return None
-            return py, False
         if pkg_dir.is_dir():
             raise _NamespacePackageError(
                 f"namespace packages are not supported: '{modname}' resolves to directory "
@@ -528,21 +761,41 @@ def collect_app_modules(script: Path, root: Path) -> tuple[list[tuple[str, bool,
     return ordered, sorted(warnings)
 
 
+def load_import_trace(path: Path) -> list[str]:
+    """Read module names recorded by a run with PYCKER_TRACE_IMPORTS set
+    (one module name per line; blank lines and '#' comments are ignored).
+    Duplicates are removed, order is preserved."""
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError as e:
+        raise SystemExit(f"--imports: cannot read {path}: {e}")
+    mods: list[str] = []
+    seen: set[str] = set()
+    for lineno, raw in enumerate(text.splitlines(), 1):
+        name = raw.strip()
+        if not name or name.startswith("#"):
+            continue
+        if not all(part.isidentifier() for part in name.split(".")):
+            raise SystemExit(f"--imports: {path}:{lineno}: not a module name: {name!r}")
+        if name not in seen:
+            seen.add(name)
+            mods.append(name)
+    return mods
+
+
 def compute_trim_set(script: Path, includes: list[str],
-                     app_modules: list[tuple[str, bool, str, bytes]] | None = None
+                     app_modules: list[tuple[str, bool, str, bytes]] | None = None,
+                     trace_modules: list[str] | None = None
                      ) -> tuple[set[str], set[str]]:
     """Closure of stdlib modules statically imported by the script (+ seeds).
 
     Dependencies come from the bytecode of the pyc files inside the pinned
     runtime zip, so no external CPython source tree is needed and the analysis
     always matches the runtime being shipped.
+    `trace_modules` are names observed by a PYCKER_TRACE_IMPORTS run; they seed
+    the closure just like --include, which covers imports the static scan
+    cannot see (C-level imports, importlib.import_module, ...).
     Returns (kept zip entries, module names seen in the closure)."""
-    if sys.version_info[:2] != RUNTIME_PY:
-        raise SystemExit(
-            f"--trim parses the bundled Python {RUNTIME_PY[0]}.{RUNTIME_PY[1]} pyc files and must run "
-            f"under the portable interpreter (pycker.bat / python\\python.exe); "
-            f"current interpreter is {sys.version_info[0]}.{sys.version_info[1]}"
-        )
     try:
         script_code = compile(script.read_bytes(), str(script), "exec", dont_inherit=True)
     except SyntaxError as e:
@@ -568,7 +821,7 @@ def compute_trim_set(script: Path, includes: list[str],
                 raise ValueError("truncated pyc")
             return marshal.loads(data[16:])
 
-        todo = list(TRIM_SEEDS) + [m for m in includes if m]
+        todo = list(TRIM_SEEDS) + [m for m in includes if m] + [m for m in trace_modules or () if m]
         todo += _imports_in_code(script_code, "__main__", False, skip_guards=False)
         for mod_name, is_pkg, _rel, blob in app_modules or ():
             todo += _imports_in_code(marshal.loads(blob[16:]), mod_name, is_pkg, skip_guards=True)
@@ -587,6 +840,8 @@ def compute_trim_set(script: Path, includes: list[str],
             parent = mod.rpartition(".")[0]
             if parent:
                 todo.append(parent)
+            top = mod.split(".")[0]
+            todo.extend(C_DYNAMIC_IMPORTS.get(top, ()))
             try:
                 code = load_code(mod)
             except Exception as e:  # corrupt / unsupported pyc
@@ -634,7 +889,7 @@ def select_runtime(seen_modules: set[str] | None) -> tuple[list[Path], list[Path
 
 
 def build_pack(script: Path, trim: bool = False, includes: list[str] | None = None,
-               root: Path | None = None) -> bytes:
+               root: Path | None = None, trace_modules: list[str] | None = None) -> bytes:
     entries: list[tuple[int, int, str, bytes]] = []
     root = (root or script.parent).resolve()
     app_modules, warnings = collect_app_modules(script, root)
@@ -647,7 +902,7 @@ def build_pack(script: Path, trim: bool = False, includes: list[str] | None = No
     keep = None
     seen = None
     if trim:
-        keep, seen = compute_trim_set(script, includes or [], app_modules)
+        keep, seen = compute_trim_set(script, includes or [], app_modules, trace_modules)
     pyds, natives = select_runtime(seen)
 
     for name in CORE_DLLS:
@@ -696,8 +951,8 @@ def make_container(inner: bytes, level: int | None) -> bytes:
     try:
         from compression import zstd  # Python 3.14+ stdlib
     except ImportError:
-        raise SystemExit("compression.zstd needs Python 3.14+ (run the builder with C:\\Python314\\python.exe) "
-                         "or pass --no-compress")
+        raise SystemExit("compression.zstd needs Python 3.14+ (run the builder with pycker.bat / "
+                         "python\\python.exe) or pass --no-compress")
     frame = zstd.compress(inner, level=level)
     hdr = struct.pack("<4sIIIQQQQ", b"PZCK", 2, 1, 0, len(inner), len(frame), 0, 0)
     assert len(hdr) == 48
@@ -706,7 +961,13 @@ def make_container(inner: bytes, level: int | None) -> bytes:
     return hdr + frame
 
 
+def _announce_build_dir() -> None:
+    if BUILD_DIR != ROOT / "build":
+        log(f"build intermediates: {BUILD_DIR} (override with PYCKER_BUILD_DIR)")
+
+
 def cmd_stub(args) -> int:
+    _announce_build_dir()
     objs = compile_stub_objects(force=args.force)
     # bare stub: link a tiny placeholder so the g_pyck_* symbols resolve
     pobj = build_payload_object(b"\0" * 32, tag="placeholder", force=args.force)
@@ -716,6 +977,13 @@ def cmd_stub(args) -> int:
 
 
 def cmd_build(args) -> int:
+    if sys.version_info[:2] != RUNTIME_PY:
+        raise SystemExit(
+            f"the builder must run under the portable Python {RUNTIME_PY[0]}.{RUNTIME_PY[1]} "
+            f"(pycker.bat / python\\python.exe): code objects are marshalled for, and --trim parses, "
+            f"the bundled runtime; current interpreter is "
+            f"{sys.version_info[0]}.{sys.version_info[1]}"
+        )
     script = Path(args.script).resolve()
     if not script.is_file():
         raise SystemExit(f"script not found: {script}")
@@ -728,16 +996,37 @@ def cmd_build(args) -> int:
                 "the entry script is specified positionally: pycker build <entry.py> -o <out.exe>")
     else:
         root = script.parent.resolve()
+    _announce_build_dir()
+    trace_modules: list[str] = []
+    if args.imports is not None:
+        if not args.trim:
+            raise SystemExit("--imports requires --trim")
+        imports_file = Path(args.imports).expanduser().resolve()
+        if not imports_file.is_file():
+            raise SystemExit(f"--imports: file not found: {imports_file}")
+        trace_modules = load_import_trace(imports_file)
+        log(f"import trace: {len(trace_modules)} module(s) seeded from {imports_file.name}")
+    # validate + build resources first: bad resource input fails fast, before
+    # the (comparatively slow) payload packing and compression
+    try:
+        res_bytes = build_resource_blob(args, out)
+    except ResourceError as e:
+        raise SystemExit(f"resources: {e}")
     prepare_embed()
     objs = compile_stub_objects(force=args.force_stub)
     inner = build_pack(script, trim=args.trim,
                        includes=[m.strip() for m in (args.include or "").split(",") if m.strip()],
-                       root=root)
+                       root=root, trace_modules=trace_modules)
     level = None if args.no_compress else args.zstd_level
     payload = make_container(inner, level)
     pobj = build_payload_object(payload, tag="pyck")
-    log(f"payload object: {pobj.relative_to(ROOT)} ({payload.__len__() / 1048576:.2f} MiB via .incbin)")
-    link_exe([*objs, pobj], out)
+    log(f"payload object: {pobj.relative_to(BUILD_DIR)} ({payload.__len__() / 1048576:.2f} MiB via .incbin)")
+    link_objs = [*objs, pobj]
+    if res_bytes is not None:
+        res_obj = res_to_coff(res_bytes)
+        link_objs.append(res_obj)
+        log(f"resources: {len(res_bytes)} bytes .res -> {res_obj.name}")
+    link_exe(link_objs, out, noconsole=args.noconsole)
     log(f"built {out} ({out.stat().st_size / 1048576:.2f} MiB)")
     return 0
 
@@ -760,8 +1049,40 @@ def main() -> int:
     p2.add_argument("--trim", action="store_true",
                     help="keep only the stdlib modules statically reachable from the script (all codecs are kept)")
     p2.add_argument("--include", default="", help="comma separated extra stdlib modules to keep (with --trim)")
+    p2.add_argument("--imports", default=None, metavar="FILE",
+                    help="module names recorded by a PYCKER_TRACE_IMPORTS run, used as extra --trim seeds "
+                         "(catches C-level and dynamic imports)")
     p2.add_argument("--root-path", default=None, metavar="DIR",
                     help="root directory used to resolve local Python modules (default: directory of the entry script)")
+    p2.add_argument("--noconsole", action="store_true",
+                    help="GUI subsystem: no console window (link with --subsystem,windows)")
+
+    rg = p2.add_argument_group("resources (embedded in the PE .rsrc section)")
+    rg.add_argument("--icon", metavar="ICO|EXE",
+                    help="embed an icon: a .ico file, or an .exe/.dll whose default icon group is extracted")
+    rg.add_argument("--manifest", metavar="FILE",
+                    help="embed an application manifest (raw XML; RT_MANIFEST id 1)")
+    rg.add_argument("--uac", choices=list(("asInvoker", "highestAvailable", "requireAdministrator")), metavar="LEVEL",
+                    help="generate a manifest with requestedExecutionLevel LEVEL "
+                         "(asInvoker | highestAvailable | requireAdministrator); includes Win7-11 compatibility "
+                         "and PerMonitorV2 DPI awareness")
+    rg.add_argument("--require-admin", action="store_true",
+                    help="shorthand for --uac requireAdministrator (UAC elevation prompt)")
+    rg.add_argument("--clone", metavar="PE",
+                    help="copy VERSIONINFO, icon and manifest from an existing .exe/.dll "
+                         "(explicit resource options override the cloned ones)")
+    rg.add_argument("--file-version", metavar="A.B.C.D",
+                    help="VERSIONINFO FILEVERSION and FileVersion string (default 1.0.0.0)")
+    rg.add_argument("--product-version", metavar="A.B.C.D",
+                    help="VERSIONINFO PRODUCTVERSION and ProductVersion string (default: file version)")
+    rg.add_argument("--company", metavar="TEXT", help="VERSIONINFO CompanyName")
+    rg.add_argument("--product", metavar="TEXT", help="VERSIONINFO ProductName")
+    rg.add_argument("--description", metavar="TEXT", help="VERSIONINFO FileDescription")
+    rg.add_argument("--copyright", metavar="TEXT", help="VERSIONINFO LegalCopyright")
+    rg.add_argument("--comments", metavar="TEXT", help="VERSIONINFO Comments")
+    rg.add_argument("--internal-name", metavar="TEXT", help="VERSIONINFO InternalName (default: the exe stem)")
+    rg.add_argument("--original-filename", metavar="TEXT",
+                    help="VERSIONINFO OriginalFilename (default: the output exe name)")
     p2.set_defaults(func=cmd_build)
     args = ap.parse_args()
     return args.func(args)

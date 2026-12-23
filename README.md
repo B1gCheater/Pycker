@@ -43,7 +43,12 @@ runtime and all dependencies run directly from memory.
 Building a payload requires:
 
 - Windows x64.
-- MinGW-w64 x64 GCC (on `PATH`, or set `PYCKER_GCC` to `gcc.exe`).
+- MinGW-w64 x64 GCC, located through the environment only (no hard-coded
+  paths): `PYCKER_GCC` (full path to `gcc.exe`) if set - an invalid value is
+  an error, never a silent fallback - otherwise `gcc` is looked up on `PATH`,
+  where MinGW-w64 installers normally put it. `windres.exe` comes from
+  `PYCKER_WINDRES` if set, otherwise from the directory of the gcc in use
+  (binutils ships with the same toolchain), otherwise from `PATH`.
 
 No system Python installation is required: the repository ships the pinned
 portable runtime in `python/` (CPython 3.14.11 embeddable distribution), and
@@ -53,6 +58,9 @@ portable runtime in `python/` (CPython 3.14.11 embeddable distribution), and
 ## Quick start
 
 ```bat
+:: gcc is found on PATH; or point at a specific one explicitly:
+:: set PYCKER_GCC=C:\mingw64\bin\gcc.exe
+
 :: Build an example (uses python\python.exe through pycker.bat)
 pycker.bat build examples\hello.py -o build\out\hello.exe
 build\out\hello.exe one two --flag
@@ -63,6 +71,33 @@ python\python.exe tools\run_tests.py
 
 `pycker.bat` forwards all arguments to `python\python.exe tools\pycker.py`
 without changing the working directory and preserves the exit code.
+
+### Paths
+
+Pycker can be installed anywhere (including `C:\Program Files\Pycker`) and
+`pycker.bat` can be put on `PATH`; it works from any shell working directory.
+
+- **Install directory** (the folder of `pycker.bat`, via `%~dp0`): the portable
+  Python (`python\python.exe`), `tools\`, `src\` and `vendor\` are always
+  resolved relative to the batch file, never relative to the current directory
+  or to a system Python installation.
+- **Shell working directory** (the PowerShell / cmd cwd): relative paths given
+  on the command line - the entry script, `-o/--output` (missing parent
+  directories are created), `--root-path`, `--icon`, `--manifest`, `--clone`,
+  `--imports`, and a relative `PYCKER_BUILD_DIR` - are resolved against the
+  cwd.
+- **Build intermediates** (compiled stub/zstd objects, the `.incbin` payload,
+  converted `.res` objects) go to `<install>\build` when that directory is
+  writable (development checkout). If the install directory is read-only (for
+  example `C:\Program Files\Pycker` for a normal user), they go to
+  `%LOCALAPPDATA%\Pycker\build-<hash of the install path>` instead and a notice
+  is printed. `PYCKER_BUILD_DIR=<dir>` forces a specific location. Final
+  outputs (`-o`) never go to the cache directory.
+- The builder sets `dont_write_bytecode`, so no `__pycache__` is written into
+  the install directory either.
+- Toolchain lookup: `gcc` from `PYCKER_GCC` or `PATH`; `windres` from
+  `PYCKER_WINDRES`, the directory of that gcc, or `PATH` (see
+  [Requirements](#requirements)).
 
 ### CLI reference
 
@@ -81,7 +116,16 @@ pycker.bat build <script.py> -o <output.exe> [options]
 | `--no-compress` | Embed the raw inner pack (legacy path, about 28 MiB for the full runtime). |
 | `--trim` | Keep only standard-library modules reachable from the script (see [Trimming](#trimming)). |
 | `--include <a,b>` | Extra standard-library modules to keep with `--trim` (comma separated, spaces are trimmed). |
+| `--imports <FILE>` | With `--trim`: also seed the module closure with names recorded by a `PYCKER_TRACE_IMPORTS` run (see [Runtime import tracing](#runtime-import-tracing)). |
 | `--root-path <DIR>` | Root directory for resolving local Python modules (default: the directory containing the entry script). Must be a directory. |
+| `--noconsole` | GUI subsystem build (no console window). Startup errors and unhandled exceptions are shown in a message box; `SystemExit` still sets the process exit code. |
+| `--icon <ICO\|EXE>` | Embed an icon from a `.ico` file or extract the default icon group from an `.exe`/`.dll` (see [Resources](#resources-icon-version-info-manifest)). |
+| `--manifest <FILE>` | Embed an application manifest (raw XML, `RT_MANIFEST` id 1). |
+| `--uac <LEVEL>` | Generate a manifest with `requestedExecutionLevel` = `asInvoker`, `highestAvailable` or `requireAdministrator`, plus Win7-11 compatibility and PerMonitorV2 DPI awareness. |
+| `--require-admin` | Shorthand for `--uac requireAdministrator`. |
+| `--clone <PE>` | Copy `VERSIONINFO`, icon and manifest from an existing `.exe`/`.dll`; explicit resource options override the cloned parts. |
+| `--file-version`, `--product-version` | `VERSIONINFO` FILEVERSION / PRODUCTVERSION and their strings, `A.B.C.D` (default `1.0.0.0`; product version defaults to the file version). |
+| `--company`, `--product`, `--description`, `--copyright`, `--comments`, `--internal-name`, `--original-filename` | `VERSIONINFO` string fields (`CompanyName`, `ProductName`, `FileDescription`, `LegalCopyright`, `Comments`, `InternalName`, `OriginalFilename`). Any of these enables the version resource. |
 | `--force-stub` | Rebuild all stub/zstd objects regardless of timestamps. |
 | `--force` (`stub` only) | Same forced rebuild for the `stub` subcommand. |
 
@@ -92,6 +136,15 @@ pycker.bat build examples\hello.py -o build\out\hello.exe --trim
 pycker.bat build examples\hello.py -o build\out\hello.exe --trim --include multiprocessing,unittest
 pycker.bat build examples\hello.py -o build\out\hello.exe --zstd-level 22
 pycker.bat build examples\hello.py -o build\out\hello.exe --no-compress
+pycker.bat build examples\gui_hello.py -o build\out\gui.exe --noconsole
+
+:: Icon, version info and an admin (UAC) manifest
+pycker.bat build app.py -o build\out\app.exe --icon app.ico --file-version 1.2.3.0 ^
+    --company "Acme Ltd" --product "Acme App" --description "Acme App" --require-admin
+:: Copy version info + icon + manifest from an existing exe, then override the version
+pycker.bat build app.py -o build\out\app.exe --clone C:\Windows\System32\notepad.exe --file-version 9.9.9.9
+:: Raw manifest, icon extracted from another exe
+pycker.bat build app.py -o build\out\app.exe --icon build\out\other.exe --manifest app.manifest
 
 :: Multi-file app: default root is the directory of the entry script
 pycker.bat build tests\multi_app\main.py -o build\out\multi.exe
@@ -101,7 +154,103 @@ pycker.bat build tests\multi_root\myapp\main.py -o build\out\rootpath.exe --root
 
 `--trim` analyzes the pyc files in the pinned runtime and therefore requires the
 matching Python 3.14 interpreter; use `pycker.bat` (or `python\python.exe`).
-Running `--trim` under another interpreter fails with a clear error.
+Every build has the same requirement (local application modules are marshalled
+for the bundled runtime), so `build` under another interpreter fails with a
+clear error.
+
+### GUI builds (`--noconsole`)
+
+`--noconsole` links the stub with `--subsystem,windows`, so Windows does not
+allocate a console window (the entry point is still `wmain`). Because there is
+no console to print to:
+
+- fatal startup errors (bad pack, interpreter startup failure) are shown with
+  `MessageBoxW` as well as written to stderr;
+- an unhandled exception in the script is shown in a message box before the
+  normal traceback handling; `SystemExit` is never boxed - it exits with its
+  code like on the console.
+
+GUI scripts should treat `sys.stdout` / `sys.stderr` as possibly `None`
+(CPython sets them to `None` when the process has no console and no inherited
+handles); `examples\gui_hello.py` shows a small `log()` helper doing that.
+For proper DPI scaling add a manifest (`--uac asInvoker` generates one with
+`PerMonitorV2`; any `--uac` level works too).
+
+## Resources (icon, version info, manifest)
+
+Pycker embeds Windows resources in the PE `.rsrc` section: an application icon
+(`RT_ICON` + `RT_GROUP_ICON`), a `VERSIONINFO` block (`RT_VERSION`) and an
+application manifest (`RT_MANIFEST`).
+
+### How it is built
+
+`tools\pycker_res.py` writes the binary Win32 `.res` format directly in Python:
+no `rc.exe`, no Windows SDK and no `.rc` parser, and every string is written as
+UTF-16LE, so Chinese text, `(R)`, `(C)` and other Unicode survive unchanged.
+The builder then runs `windres -J res -O coff` - a pure binary `.res` to COFF
+conversion from binutils, which ships next to the mingw-w64 gcc Pycker already
+uses - and links the resulting `.rsrc` object together with the stub and the
+`.incbin` payload object. Resources are normal PE data, so the stub still never
+reads its own file. `windres.exe` comes from `PYCKER_WINDRES` if set, otherwise
+from the directory of the gcc in use, otherwise from `PATH`.
+
+### Icon
+
+`--icon <file>` accepts:
+
+- a `.ico` file (any number of sizes, including PNG-compressed 256x256 images);
+- an `.exe` or `.dll`: its default icon group is extracted and re-embedded
+  (resource directory order, the same group Explorer shows for the file).
+
+```bat
+pycker.bat build app.py -o build\out\app.exe --icon app.ico
+pycker.bat build app.py -o build\out\app.exe --icon C:\Windows\System32\notepad.exe
+```
+
+### Version info
+
+Any of the version options enables `RT_VERSION`:
+
+| Option | `StringFileInfo` key |
+| --- | --- |
+| `--file-version A.B.C.D` | numeric `FILEVERSION` + `FileVersion` |
+| `--product-version A.B.C.D` | numeric `PRODUCTVERSION` + `ProductVersion` |
+| `--company TEXT` | `CompanyName` |
+| `--product TEXT` | `ProductName` |
+| `--description TEXT` | `FileDescription` |
+| `--copyright TEXT` | `LegalCopyright` |
+| `--comments TEXT` | `Comments` |
+| `--internal-name TEXT` | `InternalName` |
+| `--original-filename TEXT` | `OriginalFilename` |
+
+Defaults: file version `1.0.0.0`, product version = file version,
+`OriginalFilename` = output file name, `InternalName` = output file stem. The
+language/codepage block is `040904B0` (en-US, Unicode).
+
+### Manifest and UAC
+
+- `--uac asInvoker|highestAvailable|requireAdministrator` generates a standard
+  manifest: `assemblyIdentity` (amd64), `trustInfo` with the requested
+  execution level, compatibility GUIDs for Windows 7/8/8.1/10/11, and
+  `PerMonitorV2` DPI awareness + `longPathAware`. `--require-admin` is a
+  shorthand for `--uac requireAdministrator`.
+- `--manifest <file>` embeds a raw XML manifest exactly as given (mutually
+  exclusive with `--uac`/`--require-admin`); use it for custom settings such as
+  common-controls v6 dependencies or a different DPI policy.
+
+An executable with `requireAdministrator` shows the UAC prompt when launched by
+a non-elevated user (and cannot be started from a non-elevated process without
+`ShellExecute`/elevation).
+
+### Cloning from an existing executable
+
+`--clone <PE>` copies whatever resources the source has: `VERSIONINFO` (fixed
+versions, string tables; the source language block, e.g. `080404B0`, is kept),
+the default icon group and the manifest. Explicit options override the cloned
+part: `--icon`, `--manifest`/`--uac`, and the version fields (`--file-version`
+and `--product-version` replace both the numeric value and the string; other
+fields replace just that string). This mirrors the old `vergen` clone workflow
+without shipping `rc.exe`.
 
 ## Multi-file applications
 
@@ -137,6 +286,8 @@ The v1 application contract:
 - A local module `name` resolves to `<root>\name.py`; a package `pkg` requires
   `<root>\pkg\__init__.py`. Dotted names map to subdirectories
   (`pkg.mod` -> `<root>\pkg\mod.py`). Relative imports inside packages work.
+  If both `<root>\name.py` and `<root>\name\__init__.py` exist, the file wins
+  (same precedence as CPython's FileFinder).
 - Only modules reachable from the entry script's static imports are packed;
   local modules are scanned recursively (their own imports are followed, and
   imports inside `if __name__ == "__main__":` are ignored for non-entry
@@ -176,9 +327,13 @@ timestamps, no absolute build paths).
 3. Write the payload to `build/obj/payload/pyck.bin`, generate a tiny assembly
    file that `.incbin`s it into a `.pyck` read-only data section with
    `g_pyck_start` / `g_pyck_end` link-time symbols, and assemble it to COFF.
-4. Link the stub objects, the vendored zstd decoder objects and the payload
-   object into the final PE with the MinGW linker. No PE header patching is
-   performed; the linker lays out the `.pyck` section.
+4. If resources were requested (`--icon`, version fields, `--manifest`/`--uac`,
+   `--clone`), write a binary `.res` and convert it to a COFF `.rsrc` object
+   with `windres -J res -O coff`.
+5. Link the stub objects, the vendored zstd decoder objects, the payload
+   object and the optional resource object into the final PE with the MinGW
+   linker. No PE header patching is performed; the linker lays out the `.pyck`
+   and `.rsrc` sections.
 
 ### Runtime flow
 
@@ -259,11 +414,54 @@ files in `python\python314.zip`:
 - `from x import y` also adds `x.y` as a submodule candidate.
 - All `encodings/*` modules are always kept; pyd files are selected by module
   name and native DLLs by following the PE import tables of what is kept.
+- Modules imported from C code are added for known cases: `ctypes._layout` is
+  pulled in whenever `ctypes` is used (`_ctypes` imports it when a `Structure`
+  subclass is defined).
 
 Limitations: dynamic imports (`importlib.import_module(variable)`, plugin or
 entry-point discovery) are not detected; add such modules with `--include`.
 A pyd whose C initialization imports another module also needs that module in
 `--include` (for example `_asyncio` needs `asyncio`).
+
+### Runtime import tracing
+
+Static bytecode analysis cannot see imports that only happen at runtime:
+`importlib.import_module("name")`, plugin or entry-point discovery, or modules
+imported from C code while a `.pyd` initializes (for example `_zoneinfo` imports
+`zoneinfo._common`, and `_asyncio` imports `asyncio.*`). To capture those
+automatically:
+
+1. Build the app **without** `--trim` (the full runtime contains everything, so
+   the trace never stops early on a missing module).
+2. Run it normally with the trace enabled. Every module the app resolves from
+   the pack (stdlib pyc, local app module or pyd) is appended to the trace file,
+   whether the import came from Python bytecode, `importlib.import_module` or C
+   code inside a pyd:
+
+   ```bat
+   set PYCKER_TRACE_IMPORTS=1
+   build\out\app_trace.exe
+   :: records to build\out\app_trace.imports.txt (one module name per line)
+   ```
+
+   `PYCKER_TRACE_IMPORTS=<path>` writes to an explicit file instead; the trace is
+   appended, so exercising several code paths (different arguments, commands)
+   accumulates their imports.
+3. Rebuild trimmed, seeding the closure with the trace:
+
+   ```bat
+   pycker.bat build app.py -o build\out\app.exe --trim --imports build\out\app_trace.imports.txt
+   ```
+
+The trace names are added to the same closure as `--include` (they seed it; their
+own static imports are followed as usual), so the result keeps everything the
+recorded run needed and nothing more. Modules that the app probes with
+`importlib.util.find_spec()` / failed optional imports may be kept as well -
+over-inclusion only costs size and never breaks the app. Run the traced app
+through every feature you intend to ship to get a complete trace.
+
+Tracing is opt-in: without `PYCKER_TRACE_IMPORTS` a build never writes anything
+to disk.
 
 Measured sizes with the full standard library:
 
@@ -301,7 +499,7 @@ Measured sizes with the full standard library:
 
 ## Verified test coverage
 
-`python\python.exe tools\run_tests.py` runs the end-to-end suite (all 14 checks
+`python\python.exe tools\run_tests.py` runs the end-to-end suite (all 23 checks
 pass on the development machine, Windows x64):
 
 - `hello.py` basics: version `3.14.11`, `sys.path == []`, `__file__` absent.
@@ -322,6 +520,32 @@ pass on the development machine, Windows x64):
   `KeyboardInterrupt`, and no files created next to the executable or in
   `TEMP`/`TMP`; also executes from a fresh directory with a different `cwd`.
 - `t_threads.py --trim`: trimmed build passes the full thread test.
+- `t_nodisk.py --noconsole`: GUI-subsystem build; `sys.exit(7)` yields exit code 7.
+- `t_trace.py`: plain `--trim` fails on a dynamic `importlib.import_module("colorsys")`
+  and on `import _zoneinfo` (its C init needs `zoneinfo.*`); a run with
+  `PYCKER_TRACE_IMPORTS=1` records both, and `--trim --imports <trace>` builds a
+  working trimmed executable.
+- resources (icon + Unicode `VERSIONINFO` + generated `asInvoker` manifest):
+  built with `--icon test.ico --file-version 3.2.1.0 --product-version 4.5.6.7
+  --company "Acme 测试 Ltd" ... --uac asInvoker`; the exe still runs, and the
+  icon, fixed/string version info (`version.dll`) and manifest XML
+  (`FindResourceW`, parsed with `ElementTree`) are read back and verified.
+- resources (`--require-admin --noconsole`): manifest requests
+  `requireAdministrator`, PE subsystem is 2 (WINDOWS_GUI).
+- resources (`--clone <exe>`): version, icon and manifest are copied from a
+  built exe; explicit `--file-version` / `--company` override only those
+  fields; the clone runs.
+- resources (`--icon <exe>`, `--manifest <file>`): icon extracted from an
+  existing exe; raw manifest bytes embedded unchanged; no version resource.
+- resources input validation: `--manifest` + `--uac`, `--require-admin` +
+  conflicting `--uac`, malformed or out-of-range versions, missing icon or
+  manifest files are rejected before packing.
+- paths: from a temporary cwd, a relative script, relative `--icon` and
+  relative `-o out\sub\app.exe` resolve against the cwd (parent dirs created);
+  the cwd gets no build cache; icon and version are present in the output.
+- paths: `PYCKER_BUILD_DIR=cache` (relative) collects all intermediates under
+  `<cwd>\cache` and the built exe still passes `t_nodisk`'s no-files-written
+  check.
 - `multi_app` (default root): sibling module `util`, package `pkg` with
   relative import (`from . import helper`) and `from pkg.helper import VALUE`;
   built both with the full runtime and with `--trim`.
@@ -345,6 +569,7 @@ Pycker/
 |   `-- pyhost.c / pyhost.h    CPython API binding, isolated init, _pycker and encodings bootstrap
 |-- tools/
 |   |-- pycker.py              Builder: compile stub+zstd, collect runtime, compress, embed, link
+|   |-- pycker_res.py          .res writer (icon / VERSIONINFO / manifest), PE resource reader for --clone
 |   `-- run_tests.py           End-to-end test runner
 |-- tests/                     Test scripts, multi-file fixtures and tests\loader.py shellcode loader
 |-- examples/                  Example scripts
@@ -363,6 +588,7 @@ Debug environment variables for the stub:
 | `PYCKER_VERBOSE=1` | Print mapping logs (bases, TLS, CFG) to stderr. |
 | `PYCKER_CRASHLOG=1` | Install a VEH that prints exception code, RIP and registers on crash. |
 | `PYCKER_DISK=1` | Development only: load `python314.dll`/`.pyd` from `<exe_dir>\pyembed\` with the system loader instead of manual mapping (A/B testing). |
+| `PYCKER_TRACE_IMPORTS=1` | Development only: append every module resolved from the pack to `<exe_dir>\<exe name>.imports.txt`. Set to a path to choose another file. Used as `--trim --imports <file>` seeds. This is the only mode that writes a file at runtime. |
 
 ## Limitations and known issues
 
@@ -373,8 +599,10 @@ Debug environment variables for the stub:
 - **Pinned runtime**: CPython 3.14.11 on Windows x64 only. Other Python
   versions or architectures require rebuilding the stub against matching
   headers and blobs.
-- **No GUI support**: console subsystem only; no icon, version resources or
-  windowed mode.
+- **Default icon unless asked**: without `--icon`/`--clone` a build keeps the
+  stub's default PE icon and carries no version info or manifest. Supported
+  resource types are icon, `VERSIONINFO` and manifest (for other manifest
+  features use `--manifest` with your own XML).
 - **Unsupported stdlib pieces**: no `tkinter`, `venv`, `ensurepip`, `idlelib`
   or `tzdata` (absent from the official embeddable distribution).
 - **`multiprocessing` spawn**: child processes expect `sys.executable -c ...`
@@ -396,13 +624,14 @@ Debug environment variables for the stub:
 - **No automatic 3.14 discovery**: the builder requires `python\python.exe`
   (or another Python 3.14 with `compression.zstd`); other interpreters can only
   build with `--no-compress`.
-- **`--trim` is static analysis**: dynamic imports need `--include`; it must
-  run under the bundled 3.14 interpreter.
+- **`--trim` is static analysis**: dynamic imports need `--include` or a
+  `PYCKER_TRACE_IMPORTS` run fed back with `--imports`; it must run under the
+  bundled 3.14 interpreter.
 
 ## Building and testing from source
 
 ```bat
-:: Optional: point the builder at a specific gcc
+:: Optional: use a specific gcc instead of the one on PATH (no hard-coded paths)
 set PYCKER_GCC=C:\path\to\gcc.exe
 
 :: Rebuild the C stub

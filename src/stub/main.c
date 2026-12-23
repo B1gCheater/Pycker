@@ -13,6 +13,47 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdarg.h>
+
+int stub_is_gui(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        cached = 0;
+        uint8_t *base = (uint8_t *)GetModuleHandleW(NULL);
+        if (base) {
+            IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)base;
+            if (dos->e_magic == IMAGE_DOS_SIGNATURE) {
+                IMAGE_NT_HEADERS64 *nt = (IMAGE_NT_HEADERS64 *)(base + dos->e_lfanew);
+                if (nt->Signature == IMAGE_NT_SIGNATURE) {
+                    cached = nt->OptionalHeader.Subsystem == IMAGE_SUBSYSTEM_WINDOWS_GUI;
+                }
+            }
+        }
+    }
+    return cached;
+}
+
+void stub_message_box(const char *title, const char *text) {
+    wchar_t wtitle[256] = L"Pycker";
+    wchar_t wtext[4096] = L"(no message)";
+    MultiByteToWideChar(CP_UTF8, 0, title, -1, wtitle, 256);
+    MultiByteToWideChar(CP_UTF8, 0, text, -1, wtext, 4096);
+    MessageBoxW(NULL, wtext, wtitle, MB_ICONERROR | MB_OK);
+}
+
+/* Report a fatal startup error: stderr when there is one, plus a message box
+   for GUI-subsystem builds (no console to print to). */
+static void fatal(const char *fmt, ...) {
+    char buf[4096];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    buf[sizeof(buf) - 1] = 0;
+    fputs(buf, stderr);
+    fflush(stderr);
+    if (stub_is_gui()) stub_message_box("Pycker", buf);
+}
 
 static LONG CALLBACK crash_logger(EXCEPTION_POINTERS *ep) {
     EXCEPTION_RECORD *er = ep->ExceptionRecord;
@@ -60,30 +101,32 @@ int wmain(int argc, wchar_t **argv) {
     if (getenv("PYCKER_CRASHLOG")) AddVectoredExceptionHandler(1, crash_logger);
 
     if (mm_init() != 0) {
-        fprintf(stderr, "pycker: mm_init failed\n");
+        fatal("pycker: mm_init failed\n");
         return 99;
     }
 
     const uint8_t *pack = g_pyck_start;
     size_t pack_len = (size_t)(g_pyck_end - g_pyck_start);
     if (pack_len < 64) {
-        fprintf(stderr, "pycker: this is a bare stub (no payload linked)\n");
+        fatal("pycker: this is a bare stub (no payload linked)\n");
         return 99;
     }
     if (pack_load(pack, pack_len) != 0) {
-        fprintf(stderr, "pycker: invalid pack payload\n");
+        const char *detail = pack_last_error();
+        if (detail && *detail) fatal("pycker: invalid pack payload: %s\n", detail);
+        else fatal("pycker: invalid pack payload\n");
         return 99;
     }
     mm_set_blob_provider(stub_blob_provider);
 
     wchar_t exe_path[MAX_PATH];
     if (!GetModuleFileNameW(NULL, exe_path, MAX_PATH)) {
-        fprintf(stderr, "pycker: GetModuleFileNameW failed\n");
+        fatal("pycker: GetModuleFileNameW failed\n");
         return 99;
     }
 
     if (pyhost_start(exe_path, argc, argv) != 0) {
-        fprintf(stderr, "pycker: interpreter startup failed\n");
+        fatal("pycker: interpreter startup failed\n");
         mm_restore_start_tls();
         return 1;
     }

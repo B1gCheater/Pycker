@@ -20,6 +20,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <wchar.h>
 
 /* ------------------------------------------------------------------ */
 /* CPython C API resolved dynamically                                   */
@@ -70,6 +71,11 @@ typedef struct {
     int (*PyModule_ExecDef)(PyObject *, PyModuleDef *);
     PyObject *(*PyMarshal_ReadObjectFromString)(const char *, Py_ssize_t);
     PyObject *(*Py_CompileStringExFlags)(const char *, const char *, int, PyCompilerFlags *, int);
+    PyObject *(*get_raised_exc)(void);
+    void (*set_raised_exc)(PyObject *);
+    PyObject *(*object_str)(PyObject *);
+    int (*PyErr_ExceptionMatches)(PyObject *);
+    PyObject *exc_system_exit;
     PyObject *(*new_ref)(PyObject *);
     void (*dec_ref)(PyObject *);
 } PyApi;
@@ -135,6 +141,12 @@ static int pyapi_resolve(void) {
     RESOLVE_FN(PyModule_ExecDef, "PyModule_ExecDef");
     RESOLVE_FN(PyMarshal_ReadObjectFromString, "PyMarshal_ReadObjectFromString");
     RESOLVE_FN(Py_CompileStringExFlags, "Py_CompileStringExFlags");
+    RESOLVE_FN(get_raised_exc, "PyErr_GetRaisedException");
+    RESOLVE_FN(set_raised_exc, "PyErr_SetRaisedException");
+    RESOLVE_FN(object_str, "PyObject_Str");
+    RESOLVE_FN(PyErr_ExceptionMatches, "PyErr_ExceptionMatches");
+    p = resolve_sym("PyExc_SystemExit", &missing);
+    if (p) api.exc_system_exit = *(PyObject **)p;
     RESOLVE_FN(new_ref, "Py_NewRef");
     RESOLVE_FN(dec_ref, "Py_DecRef");
 
@@ -214,6 +226,61 @@ static const char kBootstrapSrc[] =
 "sys.meta_path.insert(0, _MemoryFinder())\n";
 
 /* ------------------------------------------------------------------ */
+/* Runtime import tracing (opt-in, build-time trimming aid)             */
+/* ------------------------------------------------------------------ */
+
+/* PYCKER_TRACE_IMPORTS=<file>  (or "1" -> <exe dir>\<exe name>.imports.txt)
+   appends the name of every module the app actually resolves from the pack
+   (stdlib pyc, local app module or pyd) to <file>, one per line. Imports
+   performed from C (pyd initialization) and dynamic import_module() calls
+   go through the same lookup, so they are recorded too. These names can be
+   fed back to `pycker build --trim --imports <file>` as extra trim seeds.
+
+   Tracing is disabled unless the variable is set; a normal build never
+   touches the disk. */
+
+static int g_trace_state;      /* 0 = not initialised, 1 = writing, -1 = off */
+static FILE *g_trace_fp;
+
+static FILE *trace_open(void) {
+    const char *v = getenv("PYCKER_TRACE_IMPORTS");
+    if (!v || !*v || (v[0] == '0' && v[1] == 0)) return NULL;
+    wchar_t path[MAX_PATH * 2];
+    if (strcmp(v, "1") == 0) {
+        wchar_t exe[MAX_PATH];
+        DWORD n = GetModuleFileNameW(NULL, exe, MAX_PATH);
+        if (n == 0 || n >= MAX_PATH) {
+            fprintf(stderr, "pycker: PYCKER_TRACE_IMPORTS: cannot determine exe path\n");
+            return NULL;
+        }
+        size_t len = wcslen(exe);
+        if (len > 4 && _wcsicmp(exe + len - 4, L".exe") == 0) len -= 4;
+        if (len + 13 >= MAX_PATH * 2) return NULL;
+        wmemcpy(path, exe, len);
+        wcscpy(path + len, L".imports.txt");
+    } else {
+        if (MultiByteToWideChar(CP_UTF8, 0, v, -1, path, MAX_PATH * 2) <= 0) {
+            fprintf(stderr, "pycker: PYCKER_TRACE_IMPORTS: invalid output path\n");
+            return NULL;
+        }
+    }
+    FILE *fp = _wfopen(path, L"ab");
+    if (!fp) fprintf(stderr, "pycker: PYCKER_TRACE_IMPORTS: cannot open output file\n");
+    return fp;
+}
+
+static void trace_import(const char *name) {
+    if (g_trace_state < 0) return;
+    if (g_trace_state == 0) {
+        g_trace_fp = trace_open();
+        if (!g_trace_fp) { g_trace_state = -1; return; }
+        g_trace_state = 1;
+    }
+    fprintf(g_trace_fp, "%s\n", name);
+    fflush(g_trace_fp);   /* keep the trace even if the app crashes or exits hard */
+}
+
+/* ------------------------------------------------------------------ */
 /* _pycker builtin module                                               */
 /* ------------------------------------------------------------------ */
 
@@ -257,6 +324,7 @@ static PyObject *pp_lookup(PyObject *self, PyObject *arg) {
         _snprintf(fname, sizeof(fname), "<pycker>/DLLs/%s", e->name);
         fname[sizeof(fname) - 1] = 0;
     }
+    trace_import(name);
 
     PyObject *t = api.PyTuple_New(4);
     if (!t) return NULL;
@@ -459,6 +527,35 @@ static void print_pystatus(const char *what, PyStatus st) {
     if (st.func) fprintf(stderr, "  func: %s\n", st.func);
     if (st.err_msg) fprintf(stderr, "  error: %s\n", st.err_msg);
     if (st.exitcode) fprintf(stderr, "  exitcode: %d\n", st.exitcode);
+    if (stub_is_gui()) {
+        char buf[1200];
+        _snprintf(buf, sizeof(buf), "%s failed\n%s%s%s", what,
+                  st.func ? st.func : "", st.func ? ": " : "",
+                  st.err_msg ? st.err_msg : "");
+        buf[sizeof(buf) - 1] = 0;
+        stub_message_box("Pycker - startup failed", buf);
+    }
+}
+
+/* Print the pending exception; in GUI builds also show it in a message box
+   (there is no console to read it from). SystemExit is never boxed: it is a
+   normal exit request that PyErr_Print turns into a process exit. */
+static void report_exception(void) {
+    int is_exit = 0;
+    if (api.PyErr_ExceptionMatches && api.exc_system_exit) {
+        is_exit = api.PyErr_ExceptionMatches(api.exc_system_exit);
+    }
+    if (!is_exit && stub_is_gui() && api.get_raised_exc && api.set_raised_exc && api.object_str) {
+        PyObject *ex = api.get_raised_exc();   /* steals and clears */
+        if (ex) {
+            PyObject *s = api.object_str(ex);
+            const char *msg = s ? api.PyUnicode_AsUTF8AndSize(s, NULL) : NULL;
+            api.set_raised_exc(ex);           /* steals, restores */
+            if (msg) stub_message_box("Pycker - unhandled exception", msg);
+            if (s) api.dec_ref(s);
+        }
+    }
+    api.PyErr_Print();
 }
 
 int pyhost_start(const wchar_t *exe_path, int argc, wchar_t **argv) {
@@ -567,7 +664,7 @@ int pyhost_run_app(const wchar_t *exe_path) {
     src[app->size] = 0;
 
     PyObject *mainmod = api.PyImport_AddModule("__main__");
-    if (!mainmod) { api.PyErr_Print(); free(src); return 1; }
+    if (!mainmod) { report_exception(); free(src); return 1; }
     PyObject *dict = api.PyModule_GetDict(mainmod);
 
     api.PyDict_SetItemString(dict, "__builtins__", api.PyEval_GetBuiltins());
@@ -581,13 +678,13 @@ int pyhost_run_app(const wchar_t *exe_path) {
     PyObject *code = api.Py_CompileStringExFlags(src, fname, Py_file_input, NULL, -1);
     free(src);
     if (!code) {
-        api.PyErr_Print();
+        report_exception();
         return 1;
     }
     PyObject *res = api.PyEval_EvalCode(code, dict, dict);
     api.dec_ref(code);
     if (!res) {
-        api.PyErr_Print(); /* SystemExit terminates the process here */
+        report_exception(); /* SystemExit terminates the process here */
         return 1;
     }
     api.dec_ref(res);
