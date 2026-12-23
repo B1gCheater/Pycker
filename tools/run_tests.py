@@ -209,6 +209,28 @@ def main() -> int:
             print(r.stderr.decode("utf-8", "replace")[-2000:])
         return ok_
 
+    # runtime static-TLS DLL loads: keeping Python's TLS slots across ntdll's
+    # vector rebuilds, for running and new threads
+    tlsex = OUT / "t_tls.exe"
+    build_extra(ROOT / "tests" / "t_tls.py", tlsex, ["--trim"])
+    ok = check_exe(tlsex, "tls ok 4 [37, 37, 37, 37] [332833500]")
+    print(f"[{'PASS' if ok else 'FAIL'}] static-TLS DLL loads + threads")
+    if not ok:
+        return 1
+
+    # GUI subsystem + real window creation (loads msctf.dll / user32 lazily)
+    guiex = OUT / "t_gui_hello.exe"
+    build_extra(ROOT / "examples" / "gui_hello.py", guiex, ["--trim", "--noconsole"])
+    try:
+        r = subprocess.run([str(guiex), "--auto-close"], capture_output=True, timeout=30)
+        ok = r.returncode == 0
+    except subprocess.TimeoutExpired:
+        ok = False
+    print(f"[{'PASS' if ok else 'FAIL'}] gui_hello --noconsole (window + message loop)")
+    if not ok:
+        print("gui rc:", r.returncode if "r" in dir() else "timeout")
+        return 1
+
     # runtime import tracing: an untrimmed build run with PYCKER_TRACE_IMPORTS=1
     # records the modules it really resolved; `--trim --imports <trace>` then
     # keeps imports the static scan cannot see (C-level and dynamic imports)

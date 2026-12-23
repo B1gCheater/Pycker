@@ -533,6 +533,7 @@ static void *fixup_import_func(void *imp_base, const char *func, void *resolved)
 
 static int g_loader_tls_count = -1;
 static int g_manual_tls_used;
+static int g_tls_integrated;   /* 1 once manual TLS entries live in ntdll's list */
 static void *g_our_vecs[MAX_OUR_VECS];
 static int g_n_our_vecs;
 static void *g_start_tls_old;
@@ -596,8 +597,12 @@ static void *tls_hijack_current_thread(void) {
         g_start_tls_old = (void *)cur;
         g_start_tls_tid = GetCurrentThreadId();
     }
-    if (g_verbose) mm_log("[mm] TLS vector hijacked on thread: old=%p new=%p (copied %d loader entries)\n",
-                          (void *)cur, (void *)vec, copy_n);
+    if (g_verbose) {
+        uint32_t hdr = 0;
+        if (cur && (uintptr_t)cur > 0x10000) hdr = *(uint32_t *)((uint8_t *)cur - 0x10);
+        mm_log("[mm] TLS vector hijacked on thread: old=%p (cap=%u) new=%p (copied %d loader entries)\n",
+               (void *)cur, hdr, (void *)vec, copy_n);
+    }
     return (void *)cur;
 }
 
@@ -618,11 +623,18 @@ static void tls_prepare_thread(Mod *m, void *old_vec) {
 /* Called at the start of a thread we own (intercepted CreateThread /
    _beginthreadex). Returns the thread's previous TLS vector pointer. */
 void *mm_thread_attach(void) {
-    void *old_vec = tls_hijack_current_thread();
-    for (int i = 0; i < g_nmods; i++) {
-        Mod *m = &g_mods[i];
-        if (m->manual && m->ready && m->has_tls) tls_prepare_thread(m, old_vec);
+    void *old_vec = NULL;
+    if (!g_tls_integrated) {
+        /* Legacy path: ntdll does not know our manual modules, so swap in an
+           extended TLS vector and build their blocks for this thread. */
+        old_vec = tls_hijack_current_thread();
+        for (int i = 0; i < g_nmods; i++) {
+            Mod *m = &g_mods[i];
+            if (m->manual && m->ready && m->has_tls) tls_prepare_thread(m, old_vec);
+        }
     }
+    /* With loader TLS integration ntdll already allocated the manual modules'
+       blocks for this thread when it started; only the callbacks are ours. */
     for (int i = 0; i < g_nmods; i++) {
         Mod *m = &g_mods[i];
         if (!(m->manual && m->ready && m->tls_callbacks)) continue;
@@ -658,6 +670,375 @@ void mm_thread_detach(void *old_vec) {
         }
     }
     if (old_vec) write_tls_vector(old_vec);
+}
+
+/* ---- loader TLS integration ------------------------------------------- */
+
+/* ntdll's loader keeps a list of every module with static TLS (LdrpTlsList)
+   and rebuilds per-thread TLS vectors from that list whenever a new TLS DLL
+   is loaded (LdrpHandleTlsData / LdrpAllocateTls). A vector we install for a
+   manually mapped module is therefore discarded the moment any static-TLS
+   DLL is loaded (msctf.dll on the first window, for example).
+ 
+   To make manual modules real citizens, their TLS entries are appended to the
+   loader's own list with an index allocated from its bitmap. The loader then
+   allocates their blocks for every new thread and preserves them across
+   vector rebuilds. For the current thread we build a loader-format vector and
+   block ourselves (allocation from LdrpTlsHeap with the loader's headers), so
+   ntdll can free them at thread exit like its own.
+ 
+   The list, bitmap and heap handle are not exported; they are located by
+   scanning ntdll's writable data and validating every candidate against the
+   TLS directories of loaded modules. If anything does not match (unknown
+   Windows build / unexpected layout) we keep the legacy extended-vector
+   approach unchanged. */
+
+#define TLS_ENTRY_SIZE        0x48
+#define TLS_ENTRY_MAX         32
+#define TLS_MODS_MAX          512
+
+typedef struct {
+    uint64_t start, end, aoi, chars;
+    uint32_t idx;
+} TlsMod;
+
+typedef void *(__stdcall *RtlAllocateHeap_fn)(void *, ULONG, SIZE_T);
+typedef BOOL (WINAPI *HeapValidate_fn)(HANDLE, DWORD, LPCVOID);
+
+static int tls_int_state;            /* 0 = not probed, 1 = usable, -1 = legacy */
+static void *tls_list_head;          /* sentinel of ntdll's TLS module list */
+static void *tls_bitmap_slot;        /* address holding pointer to index bitmap */
+static uint32_t *tls_capacity;       /* number of vector slots the loader uses */
+static void *tls_heap;               /* LdrpTlsHeap handle */
+static RtlAllocateHeap_fn tls_rtl_alloc;
+static HeapValidate_fn tls_heap_valid;
+static uint8_t tls_entries[TLS_ENTRY_MAX][TLS_ENTRY_SIZE] __attribute__((aligned(8)));
+static int tls_n_entries;
+
+static int range_accessible(uintptr_t addr, size_t size, int write) {
+    uintptr_t p = addr, end = addr + size;
+    if (end < addr) return 0;
+    while (p < end) {
+        MEMORY_BASIC_INFORMATION mbi;
+        if (VirtualQuery((LPCVOID)p, &mbi, sizeof(mbi)) == 0) return 0;
+        if (mbi.State != MEM_COMMIT || (mbi.Protect & PAGE_GUARD) || mbi.Protect == PAGE_NOACCESS) return 0;
+        if (write) {
+            DWORD prot = mbi.Protect & 0xFF;
+            if (prot != PAGE_READWRITE && prot != PAGE_WRITECOPY &&
+                prot != PAGE_EXECUTE_READWRITE && prot != PAGE_EXECUTE_WRITECOPY) return 0;
+        }
+        uintptr_t next = (uintptr_t)mbi.BaseAddress + mbi.RegionSize;
+        if (next <= p) return 0;
+        p = next;
+    }
+    return 1;
+}
+
+static int snapshot_tls_modules(TlsMod *mods, int cap) {
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
+    if (snap == INVALID_HANDLE_VALUE) return -1;
+    int n = 0;
+    MODULEENTRY32W me;
+    me.dwSize = sizeof(me);
+    if (Module32FirstW(snap, &me)) {
+        do {
+            uint8_t *b = (uint8_t *)me.modBaseAddr;
+            if (!range_accessible((uintptr_t)b, 0x100, 0)) continue;
+            IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)b;
+            if (dos->e_magic != IMAGE_DOS_SIGNATURE) continue;
+            if (!range_accessible((uintptr_t)b + dos->e_lfanew, sizeof(IMAGE_NT_HEADERS64), 0)) continue;
+            IMAGE_NT_HEADERS64 *nt = (IMAGE_NT_HEADERS64 *)(b + dos->e_lfanew);
+            if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != 0x20B) continue;
+            IMAGE_DATA_DIRECTORY *td = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS];
+            if (!td->VirtualAddress || !td->Size) continue;
+            if (!range_accessible((uintptr_t)b + td->VirtualAddress, sizeof(IMAGE_TLS_DIRECTORY64), 0)) continue;
+            IMAGE_TLS_DIRECTORY64 *t = (IMAGE_TLS_DIRECTORY64 *)(b + td->VirtualAddress);
+            if (!t->AddressOfIndex || !range_accessible((uintptr_t)t->AddressOfIndex, 4, 0)) continue;
+            if (n >= cap) break;
+            mods[n].start = t->StartAddressOfRawData;
+            mods[n].end = t->EndAddressOfRawData;
+            mods[n].aoi = t->AddressOfIndex;
+            mods[n].chars = t->Characteristics;
+            mods[n].idx = *(DWORD *)(uintptr_t)t->AddressOfIndex;
+            n++;
+        } while (Module32NextW(snap, &me));
+    }
+    CloseHandle(snap);
+    return n;
+}
+
+/* Find LdrpTlsList: the only writable-data circular list whose nodes all carry
+   the exact TLS directory values of the loaded modules (and nothing else). */
+static void *find_tls_list_head(uint8_t *ntdll, const TlsMod *mods, int nmods, int *out_count) {
+    if (nmods <= 0 || nmods > TLS_MODS_MAX) return NULL;
+    IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)ntdll;
+    IMAGE_NT_HEADERS64 *nt = (IMAGE_NT_HEADERS64 *)(ntdll + dos->e_lfanew);
+    IMAGE_SECTION_HEADER *sec = IMAGE_FIRST_SECTION(nt);
+    void *found = NULL;
+    int found_count = 0;
+    for (WORD si = 0; si < nt->FileHeader.NumberOfSections; si++, sec++) {
+        if (!(sec->Characteristics & IMAGE_SCN_MEM_WRITE)) continue;
+        uint64_t start = (uintptr_t)ntdll + sec->VirtualAddress;
+        uint64_t vsz = sec->Misc.VirtualSize ? sec->Misc.VirtualSize : sec->SizeOfRawData;
+        if (vsz < 8) continue;
+        if (!range_accessible((uintptr_t)start, (size_t)vsz, 0)) continue;
+        for (uint64_t off = 0; off + 8 <= vsz; off += 8) {
+            uint64_t head = start + off;
+            uint64_t cur = *(uint64_t *)(uintptr_t)head;
+            if (cur < 0x10000 || cur > 0x7FFFFFFFFFFFULL || (cur & 7)) continue;
+            int used[TLS_MODS_MAX];
+            memset(used, 0, sizeof(int) * (size_t)nmods);
+            int count = 0, ok = 1;
+            while (cur != head) {
+                if (count >= nmods || cur < 0x10000 || cur > 0x7FFFFFFFFFFFULL || (cur & 7)) { ok = 0; break; }
+                if (!range_accessible((uintptr_t)cur, TLS_ENTRY_SIZE, 0)) { ok = 0; break; }
+                uint64_t s = *(uint64_t *)(uintptr_t)(cur + 0x10);
+                uint64_t e = *(uint64_t *)(uintptr_t)(cur + 0x18);
+                uint64_t a = *(uint64_t *)(uintptr_t)(cur + 0x20);
+                uint64_t ch = *(uint64_t *)(uintptr_t)(cur + 0x30) >> 32;
+                uint64_t ix = *(uint64_t *)(uintptr_t)(cur + 0x40) & 0xFFFFFFFFu;
+                int mi = -1;
+                for (int i = 0; i < nmods; i++) {
+                    if (used[i]) continue;
+                    if (mods[i].start == s && mods[i].end == e && mods[i].aoi == a &&
+                        mods[i].chars == ch && mods[i].idx == ix) { mi = i; break; }
+                }
+                if (mi < 0) { ok = 0; break; }
+                used[mi] = 1;
+                count++;
+                cur = *(uint64_t *)(uintptr_t)cur;
+                if (count == nmods && cur != head) { ok = 0; break; }
+            }
+            if (ok && count == nmods) {
+                if (found && found != (void *)(uintptr_t)head) return NULL; /* ambiguous */
+                found = (void *)(uintptr_t)head;
+                found_count = count;
+            }
+        }
+    }
+    if (!found) return NULL;
+    *out_count = found_count;
+    return found;
+}
+
+/* Find the pointer slot that references the loader's TLS-index bitmap. The
+   bitmap lives in ntdll's data (inline single word) or in a buffer it points
+   to; the slot is preceded by the capacity counter (-8) and the LdrpTlsHeap
+   handle (-0x20), which are checked as well. */
+static int find_tls_bitmap_slot(uint8_t *ntdll, const uint32_t *idxs, int nidx, int maxidx,
+                                void **out_slot, uint32_t **out_cap, void **out_heap, uint32_t *out_count) {
+    IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)ntdll;
+    IMAGE_NT_HEADERS64 *nt = (IMAGE_NT_HEADERS64 *)(ntdll + dos->e_lfanew);
+    IMAGE_SECTION_HEADER *sec = IMAGE_FIRST_SECTION(nt);
+    void *found = NULL;
+    int nfound = 0;
+    uint32_t found_cap = 0;
+    uint32_t *found_cap_ptr = NULL;
+    void *found_heap = NULL;
+    for (WORD si = 0; si < nt->FileHeader.NumberOfSections; si++, sec++) {
+        if (!(sec->Characteristics & IMAGE_SCN_MEM_WRITE)) continue;
+        uint64_t start = (uintptr_t)ntdll + sec->VirtualAddress;
+        uint64_t vsz = sec->Misc.VirtualSize ? sec->Misc.VirtualSize : sec->SizeOfRawData;
+        if (vsz < 0x28) continue;
+        if (!range_accessible((uintptr_t)start, (size_t)vsz, 0)) continue;
+        for (uint64_t off = 0; off + 8 <= vsz; off += 4) {
+            uint64_t slot = start + off;
+            if (slot < start + 0x20 || slot + 8 > start + vsz) continue;
+            uint64_t p = *(uint64_t *)(uintptr_t)slot;
+            if (p < 0x10000 || p > 0x7FFFFFFFFFFFULL || (p & 3)) continue;
+            uint64_t heap = *(uint64_t *)(uintptr_t)(slot - 0x20);
+            if (heap < 0x10000 || heap > 0x7FFFFFFFFFFFULL) continue;
+            uint32_t C = *(uint32_t *)(uintptr_t)(slot - 8);
+            if (C < (uint32_t)(maxidx + 1) || C > 128 || C > (uint32_t)nidx + 64) continue;
+            if (!range_accessible((uintptr_t)p, ((C + 31) / 32) * 4, 0)) continue;
+            if (!range_accessible((uintptr_t)(slot - 8), 4, 1)) continue;
+            if (!range_accessible((uintptr_t)p, ((C + 31) / 32) * 4, 1)) continue;
+            int ok = 1;
+            uint32_t pop = 0;
+            for (uint32_t w = 0; w < (C + 31) / 32; w++) {
+                uint32_t word = ((const uint32_t *)(uintptr_t)p)[w];
+                uint32_t mask = (C - 32 * w >= 32) ? 0xFFFFFFFFu : ((1u << (C - 32 * w)) - 1u);
+                if (word & ~mask) { ok = 0; break; }
+                pop += (uint32_t)__builtin_popcount(word & mask);
+            }
+            if (!ok || pop != (uint32_t)nidx) continue;
+            const uint32_t *bits = (const uint32_t *)(uintptr_t)p;
+            for (int i = 0; i < nidx; i++) {
+                if (!((bits[idxs[i] >> 5] >> (idxs[i] & 31)) & 1)) { ok = 0; break; }
+            }
+            if (!ok) continue;
+            if (!tls_heap_valid || !tls_heap_valid((HANDLE)(uintptr_t)heap, 0, NULL)) continue;
+            if (found && found != (void *)(uintptr_t)slot) return -1; /* ambiguous */
+            found = (void *)(uintptr_t)slot;
+            found_cap = C;
+            found_cap_ptr = (uint32_t *)(uintptr_t)(slot - 8);
+            found_heap = (void *)(uintptr_t)heap;
+            nfound = 1;
+        }
+    }
+    if (!found) return -1;
+    (void)nfound;
+    *out_slot = found;
+    *out_cap = found_cap_ptr;
+    *out_heap = found_heap;
+    *out_count = found_cap;
+    return 0;
+}
+
+/* Discover the loader TLS bookkeeping. Returns 1 when usable. */
+static int tls_integration_probe(void) {
+    if (tls_int_state != 0) return tls_int_state > 0;
+    tls_int_state = -1;
+    uint8_t *ntdll = (uint8_t *)GetModuleHandleW(L"ntdll.dll");
+    if (!ntdll) return 0;
+    HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+    if (!k32) return 0;
+    tls_rtl_alloc = (RtlAllocateHeap_fn)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlAllocateHeap");
+    tls_heap_valid = (HeapValidate_fn)GetProcAddress(k32, "HeapValidate");
+    if (!tls_rtl_alloc) return 0;
+
+    TlsMod mods[TLS_MODS_MAX];
+    int nmods = snapshot_tls_modules(mods, TLS_MODS_MAX);
+    if (nmods <= 0 || nmods >= TLS_MODS_MAX) {
+        mm_log("[mm] tls: module snapshot failed (%d)\n", nmods);
+        return 0;
+    }
+    int list_count = 0;
+    void *head = find_tls_list_head(ntdll, mods, nmods, &list_count);
+    if (!head) {
+        mm_log("[mm] tls: LdrpTlsList not found\n");
+        return 0;
+    }
+    /* collect entry indices from the discovered list */
+    uint32_t idxs[TLS_MODS_MAX];
+    int maxidx = 0;
+    void *cur = *(void **)head;
+    int n = 0;
+    while (cur != head && n < list_count) {
+        if (!range_accessible((uintptr_t)cur, TLS_ENTRY_SIZE, 0)) return 0;
+        uint32_t ix = *(uint32_t *)((uint8_t *)cur + 0x40);
+        idxs[n++] = ix;
+        if ((int)ix > maxidx) maxidx = (int)ix;
+        cur = *(void **)cur;
+    }
+    if (n != list_count) return 0;
+
+    void *slot = NULL, *heap = NULL;
+    uint32_t *cap_ptr = NULL, cap = 0;
+    mm_log("[mm] tls probe: nmods=%d list_count=%d maxidx=%d idxs=", nmods, list_count, maxidx);
+    for (int i = 0; i < n; i++) mm_log("%u ", (unsigned)idxs[i]);
+    mm_log("\n");
+    if (find_tls_bitmap_slot(ntdll, idxs, n, maxidx, &slot, &cap_ptr, &heap, &cap) != 0) {
+        mm_log("[mm] tls: bitmap state not found\n");
+        return 0;
+    }
+    tls_list_head = head;
+    tls_bitmap_slot = slot;
+    tls_capacity = cap_ptr;
+    tls_heap = heap;
+    tls_int_state = 1;
+    g_tls_integrated = 1;
+    mm_log("[mm] tls integration: list=%p bitmap_slot=%p cap=%u heap=%p (%d entries)\n",
+           head, slot, cap, heap, n);
+    return 1;
+}
+
+/* Register a manual module's TLS directory in the loader list and provision
+   the current thread. Returns the assigned index, or -1 (caller falls back
+   to the legacy hijack path). */
+static int tls_register_module(IMAGE_TLS_DIRECTORY64 *tls) {
+    if (!tls_integration_probe()) return -1;
+    if (tls_n_entries >= TLS_ENTRY_MAX) return -1;
+    uint32_t **bits_slot = (uint32_t **)tls_bitmap_slot;
+    if (!bits_slot || !range_accessible((uintptr_t)bits_slot, 8, 0)) return -1;
+    uint32_t *bits = *bits_slot;
+    if (!bits || !range_accessible((uintptr_t)bits, 8, 1)) return -1;
+
+    int idx = -1;
+    for (int i = 0; i < 32; i++) {
+        if (!((bits[i >> 5] >> (i & 31)) & 1)) { idx = i; break; }
+    }
+    if (idx < 0) return -1;
+    if (!range_accessible((uintptr_t)tls_capacity, 4, 1)) return -1;
+    uint32_t C = *tls_capacity;
+    uint32_t needC = C;
+    if ((uint32_t)(idx + 1) > C) needC = (uint32_t)((idx + 8) & ~7);
+    if (needC > 32) return -1;
+    uint8_t *head = (uint8_t *)tls_list_head;
+    uint8_t *tail = *(uint8_t **)(head + 8);
+    if (!range_accessible((uintptr_t)tail, TLS_ENTRY_SIZE, 1)) return -1;
+    if (tls->AddressOfIndex && !range_accessible((uintptr_t)tls->AddressOfIndex, 4, 1)) return -1;
+
+    /* template size / alignment (same rules ntdll uses for TLS blocks) */
+    size_t raw = 0;
+    if (tls->StartAddressOfRawData && tls->EndAddressOfRawData && tls->EndAddressOfRawData > tls->StartAddressOfRawData)
+        raw = (size_t)(tls->EndAddressOfRawData - tls->StartAddressOfRawData);
+    size_t total = raw + (size_t)tls->SizeOfZeroFill;
+    if (total == 0) total = 1;
+    size_t align = 16;
+    unsigned abits = (unsigned)((tls->Characteristics >> 20) & 0xf);
+    if (abits) {
+        size_t a = (size_t)1 << abits;
+        if (a >= 16 && a <= 0x10000) align = a;
+    }
+
+    /* All fallible work first; once we start mutating loader state there is
+       no way back, so everything after the commit below must succeed. */
+
+    /* TLS block, laid out like LdrpAllocateTls: allocated from LdrpTlsHeap,
+       base pointer stored right before the aligned block for LdrpFreeTls. */
+    uint8_t *alloc = (uint8_t *)tls_rtl_alloc(tls_heap, 0, total + align);
+    if (!alloc) return -1;
+    uint8_t *blk = (uint8_t *)(((uintptr_t)alloc + align) & ~(uintptr_t)(align - 1));
+    *(uint64_t *)(blk - 8) = (uint64_t)(uintptr_t)alloc;
+    if (raw && range_accessible((uintptr_t)tls->StartAddressOfRawData, raw, 0))
+        memcpy(blk, (void *)(uintptr_t)tls->StartAddressOfRawData, raw);
+    else if (raw)
+        memset(blk, 0, raw);
+    if (total > raw) memset(blk + raw, 0, total - raw);
+
+    /* Current thread's TLS vector: grow in loader format if the index does
+       not fit. Existing slots are preserved. */
+    uint8_t *vec = (uint8_t *)read_tls_vector();
+    uint32_t cap = 0;
+    if (vec && range_accessible((uintptr_t)vec - 0x10, 0x10, 0)) cap = *(uint32_t *)(vec - 0x10);
+    if (cap > 4096) return -1;
+    uint8_t *nvec = NULL;
+    if ((uint32_t)(idx + 1) > cap) {
+        uint32_t newcap = (uint32_t)((idx + 8) & ~7);
+        uint8_t *nv = (uint8_t *)tls_rtl_alloc(tls_heap, 0x08 /* HEAP_ZERO_MEMORY */, 0x10 + (size_t)newcap * 8);
+        if (!nv) return -1;
+        *(uint32_t *)nv = newcap;
+        nvec = nv + 0x10;
+        for (uint32_t i = 0; i < cap; i++) ((uint64_t *)nvec)[i] = ((uint64_t *)vec)[i];
+        vec = nvec;
+    }
+    ((uint64_t *)vec)[idx] = (uint64_t)(uintptr_t)blk;
+
+    /* ---- commit: no failure paths from here on ---- */
+
+    uint8_t *ent = tls_entries[tls_n_entries];
+    memset(ent, 0, TLS_ENTRY_SIZE);
+    *(uint64_t *)(ent + 0x10) = (uint64_t)tls->StartAddressOfRawData;
+    *(uint64_t *)(ent + 0x18) = (uint64_t)tls->EndAddressOfRawData;
+    *(uint64_t *)(ent + 0x20) = (uint64_t)tls->AddressOfIndex;
+    *(uint64_t *)(ent + 0x28) = 0;          /* callbacks are run by mm.c */
+    *(uint32_t *)(ent + 0x30) = tls->SizeOfZeroFill;
+    *(uint32_t *)(ent + 0x34) = tls->Characteristics;
+    *(uint64_t *)(ent + 0x38) = 0;          /* not a loader-visible module */
+    *(uint32_t *)(ent + 0x40) = (uint32_t)idx;
+    *(uint64_t *)(ent + 0x00) = (uint64_t)(uintptr_t)head;
+    *(uint64_t *)(ent + 0x08) = (uint64_t)(uintptr_t)tail;
+    *(uint64_t *)tail = (uint64_t)(uintptr_t)ent;
+    *(uint64_t *)(head + 8) = (uint64_t)(uintptr_t)ent;
+
+    bits[idx >> 5] |= (1u << (idx & 31));
+    if (needC > C) *tls_capacity = needC;
+    if (tls->AddressOfIndex) *(DWORD *)(uintptr_t)tls->AddressOfIndex = (DWORD)idx;
+    if (nvec) write_tls_vector(vec);
+    tls_n_entries++;
+    mm_log("[mm] tls: registered manual module idx=%lu (cap=%u)\n", (unsigned long)idx, *tls_capacity);
+    return idx;
 }
 
 /* ---- load config / reloc / imports ------------------------------------ */
@@ -847,25 +1228,34 @@ void *mm_load_blob(const char *name, const uint8_t *data, size_t size) {
     IMAGE_DATA_DIRECTORY *tlsdir = &dd[IMAGE_DIRECTORY_ENTRY_TLS];
     if (tlsdir->VirtualAddress && tlsdir->Size) {
         IMAGE_TLS_DIRECTORY64 *tls = (IMAGE_TLS_DIRECTORY64 *)((uint8_t *)base + tlsdir->VirtualAddress);
-        int idx = MM_TLS_BASE + g_manual_tls_used;
-        if (idx >= MM_TLS_CAP) {
-            fprintf(stderr, "pycker: %s: out of manual TLS slots\n", lname);
-            return NULL;
-        }
-        g_manual_tls_used++;
-        m->has_tls = 1;
-        m->tls_index = (DWORD)idx;
-        if (tls->AddressOfIndex) *(DWORD *)(uintptr_t)tls->AddressOfIndex = (DWORD)idx;
         uint8_t *raw = (uint8_t *)(uintptr_t)tls->StartAddressOfRawData;
         uint8_t *raw_end = (uint8_t *)(uintptr_t)tls->EndAddressOfRawData;
         m->tls_raw = raw;
         m->tls_raw_size = (raw && raw_end && raw_end > raw) ? (size_t)(raw_end - raw) : 0;
         m->tls_zero = (size_t)tls->SizeOfZeroFill;
         m->tls_callbacks = (uint64_t *)(uintptr_t)tls->AddressOfCallBacks;
-        tls_hijack_current_thread();
-        tls_prepare_thread(m, NULL); /* main thread */
-        mm_log("[mm] %s: TLS index=%lu raw=%zu zero=%zu callbacks=%p (index slot now=%lu)\n", lname, (unsigned long)idx,
-               m->tls_raw_size, m->tls_zero, (void *)m->tls_callbacks, (unsigned long)*(DWORD *)(uintptr_t)tls->AddressOfIndex);
+        m->has_tls = 1;
+
+        int idx = tls_register_module(tls);
+        int integrated = (idx >= 0);
+        if (!integrated) {
+            /* Legacy path: ntdll has no record of this module, so we keep an
+               extended TLS vector for every thread ourselves. */
+            idx = MM_TLS_BASE + g_manual_tls_used;
+            if (idx >= MM_TLS_CAP) {
+                fprintf(stderr, "pycker: %s: out of manual TLS slots\n", lname);
+                return NULL;
+            }
+            g_manual_tls_used++;
+            m->tls_index = (DWORD)idx;
+            if (tls->AddressOfIndex) *(DWORD *)(uintptr_t)tls->AddressOfIndex = (DWORD)idx;
+            tls_hijack_current_thread();
+            tls_prepare_thread(m, NULL); /* main thread */
+        }
+        m->tls_index = (DWORD)idx;
+        mm_log("[mm] %s: TLS index=%lu raw=%zu zero=%zu callbacks=%p (%s)\n", lname, (unsigned long)idx,
+               m->tls_raw_size, m->tls_zero, (void *)m->tls_callbacks,
+               integrated ? "loader list" : "legacy vector");
     }
 
     /* x64 unwind info */

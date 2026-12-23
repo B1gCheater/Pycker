@@ -370,7 +370,7 @@ loaded by the same in-memory mapper (`src/stub/mm.c`):
 | --- | --- |
 | Mapping | Allocates the whole `SizeOfImage`, copies headers and sections, applies base relocations. |
 | Imports | System DLLs are resolved through `LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_SYSTEM32)`; embedded modules are mapped recursively and resolved through their own export tables, including forwarders. |
-| Static TLS | Allocates high TLS indices (>= 32), installs per-thread blocks and runs TLS callbacks. The loader's TLS vector is saved and restored before the startup thread returns. |
+| Static TLS | Manual modules with a TLS directory are appended to ntdll's own TLS module list (`LdrpTlsList`) with an index taken from the loader's bitmap. ntdll then allocates their blocks for new threads and preserves them whenever it rebuilds TLS vectors (each static-TLS DLL load). The startup thread's vector and block are built in the loader's format from `LdrpTlsHeap`, so ntdll frees them at thread exit. The list/bitmap locations are discovered at runtime and validated against the loaded modules' TLS directories; if that fails (unknown build), legacy mode keeps the startup thread's vector at high indices (>= 32) and saves/restores it around the thread lifetime. |
 | Load config | Writes the security cookie and patches CFG check/dispatch pointers to stub gadgets. |
 | Exceptions | Registers `.pdata` through `RtlAddFunctionTable`. |
 | Protection | Applies per-section page protections (RX / RO / RW). |
@@ -378,8 +378,12 @@ loaded by the same in-memory mapper (`src/stub/mm.c`):
 | Loader emulation | Intercepts `GetModuleHandle*`, `GetModuleFileName*` and `LoadLibrary*` for embedded modules so introspection-dependent libraries such as OpenSSL work. |
 
 New threads created by the runtime are wrapped (via `CreateThread` /
-`_beginthreadex` import redirection) so they receive TLS blocks and callbacks.
-This covers Python's `threading`, `ThreadPoolExecutor` and `asyncio` threads.
+`_beginthreadex` import redirection) so they run the manual modules' TLS
+callbacks; their TLS blocks come from ntdll's list-driven allocation. This
+covers Python's `threading`, `ThreadPoolExecutor` and `asyncio` threads.
+Static-TLS DLLs loaded at runtime (`msctf.dll` for the first window,
+`dwrite.dll`, `dbghelp.dll`, ...) no longer disturb the embedded runtime's
+TLS slots.
 
 ### Container format
 
@@ -499,7 +503,7 @@ Measured sizes with the full standard library:
 
 ## Verified test coverage
 
-`python\python.exe tools\run_tests.py` runs the end-to-end suite (all 23 checks
+`python\python.exe tools\run_tests.py` runs the end-to-end suite (all 25 checks
 pass on the development machine, Windows x64):
 
 - `hello.py` basics: version `3.14.11`, `sys.path == []`, `__file__` absent.
@@ -521,6 +525,13 @@ pass on the development machine, Windows x64):
   `TEMP`/`TMP`; also executes from a fresh directory with a different `cwd`.
 - `t_threads.py --trim`: trimmed build passes the full thread test.
 - `t_nodisk.py --noconsole`: GUI-subsystem build; `sys.exit(7)` yields exit code 7.
+- `t_tls.py`: loads static-TLS DLLs (`msctf.dll`, `dwrite.dll`, `dbghelp.dll`,
+  `uxtheme.dll`) through `ctypes`, runs four Python threads while the loader
+  rebuilds TLS vectors, and starts one more thread afterwards; all results
+  intact.
+- `gui_hello.py --trim --noconsole`: real window created and closed via
+  `--auto-close` (Win32 message loop, `ctypes` window procedure, lazily loaded
+  system DLLs); exits with code 0.
 - `t_trace.py`: plain `--trim` fails on a dynamic `importlib.import_module("colorsys")`
   and on `import _zoneinfo` (its C init needs `zoneinfo.*`); a run with
   `PYCKER_TRACE_IMPORTS=1` records both, and `--trim --imports <trace>` builds a
@@ -618,9 +629,6 @@ Debug environment variables for the stub:
   untrimmed build).
 - **Visibility**: manually mapped modules do not appear in the process module
   list, so debuggers and profiling tools such as py-spy will not see them.
-- **External DLLs with static TLS**: loading an arbitrary DLL that contains a
-  static TLS directory through `ctypes` is not supported yet and can crash the
-  process.
 - **No automatic 3.14 discovery**: the builder requires `python\python.exe`
   (or another Python 3.14 with `compression.zstd`); other interpreters can only
   build with `--no-compress`.
