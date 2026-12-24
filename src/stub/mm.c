@@ -821,20 +821,65 @@ static void *find_tls_list_head(uint8_t *ntdll, const TlsMod *mods, int nmods, i
     return found;
 }
 
+/* The process heap from the PEB (gs:[0x60] -> ProcessHeap at +0x30). Older
+   ntdll builds (e.g. Windows 10 19041/19045) allocate TLS vectors and TLS
+   blocks from the process heap instead of a private LdrpTlsHeap. */
+static void *peb_process_heap(void) {
+    uint8_t *peb = NULL;
+    __asm__("movq %%gs:0x60, %0" : "=r"(peb));
+    if (!peb || !range_accessible((uintptr_t)peb + 0x30, 8, 0)) return NULL;
+    void *heap = NULL;
+    memcpy(&heap, peb + 0x30, sizeof(heap));
+    return heap;
+}
+
+static int tls_heap_ok(void *h) {
+    if (!h || (uintptr_t)h < 0x10000 || (uintptr_t)h > 0x7FFFFFFFFFFFULL) return 0;
+    if (!range_accessible((uintptr_t)h, 0x100, 0)) return 0;
+    if (!tls_heap_valid) return 0;
+    return tls_heap_valid((HANDLE)h, 0, NULL) ? 1 : 0;
+}
+
+/* Pick the heap the loader uses for TLS vectors / blocks. Newer ntdll keeps a
+   private heap handle right after the bitmap fields (slot - 0x20); older ones
+   use PEB->ProcessHeap. Both are validated with HeapValidate; an unknown
+   layout yields NULL and the caller stays in legacy mode. */
+static void *find_tls_heap(uint8_t *ntdll, uint64_t slot) {
+    uint64_t img_end = (uintptr_t)ntdll;
+    IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)ntdll;
+    if (dos->e_magic == IMAGE_DOS_SIGNATURE) {
+        IMAGE_NT_HEADERS64 *nt = (IMAGE_NT_HEADERS64 *)(ntdll + dos->e_lfanew);
+        if (nt->Signature == IMAGE_NT_SIGNATURE) img_end += nt->OptionalHeader.SizeOfImage;
+    }
+    if (slot >= 0x20 && slot - 0x20 >= (uintptr_t)ntdll) {
+        uint64_t cand = *(uint64_t *)(uintptr_t)(slot - 0x20);
+        if (cand < (uintptr_t)ntdll || cand >= img_end) {
+            if (tls_heap_ok((void *)(uintptr_t)cand)) {
+                mm_log("[mm] tls: heap from slot-0x20: %p\n", (void *)(uintptr_t)cand);
+                return (void *)(uintptr_t)cand;
+            }
+        }
+    }
+    void *ph = peb_process_heap();
+    if (tls_heap_ok(ph)) {
+        mm_log("[mm] tls: heap from PEB->ProcessHeap: %p\n", ph);
+        return ph;
+    }
+    return NULL;
+}
+
 /* Find the pointer slot that references the loader's TLS-index bitmap. The
    bitmap lives in ntdll's data (inline single word) or in a buffer it points
-   to; the slot is preceded by the capacity counter (-8) and the LdrpTlsHeap
-   handle (-0x20), which are checked as well. */
+   to; the slot is preceded by the capacity counter (-8). The heap handle is
+   located separately (find_tls_heap) because its position differs between
+   ntdll builds. */
 static int find_tls_bitmap_slot(uint8_t *ntdll, const uint32_t *idxs, int nidx, int maxidx,
                                 void **out_slot, uint32_t **out_cap, void **out_heap, uint32_t *out_count) {
     IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)ntdll;
     IMAGE_NT_HEADERS64 *nt = (IMAGE_NT_HEADERS64 *)(ntdll + dos->e_lfanew);
     IMAGE_SECTION_HEADER *sec = IMAGE_FIRST_SECTION(nt);
-    void *found = NULL;
-    int nfound = 0;
-    uint32_t found_cap = 0;
-    uint32_t *found_cap_ptr = NULL;
-    void *found_heap = NULL;
+    struct { uint64_t slot; uint32_t cap; } cands[8];
+    int ncand = 0;
     for (WORD si = 0; si < nt->FileHeader.NumberOfSections; si++, sec++) {
         if (!(sec->Characteristics & IMAGE_SCN_MEM_WRITE)) continue;
         uint64_t start = (uintptr_t)ntdll + sec->VirtualAddress;
@@ -846,8 +891,6 @@ static int find_tls_bitmap_slot(uint8_t *ntdll, const uint32_t *idxs, int nidx, 
             if (slot < start + 0x20 || slot + 8 > start + vsz) continue;
             uint64_t p = *(uint64_t *)(uintptr_t)slot;
             if (p < 0x10000 || p > 0x7FFFFFFFFFFFULL || (p & 3)) continue;
-            uint64_t heap = *(uint64_t *)(uintptr_t)(slot - 0x20);
-            if (heap < 0x10000 || heap > 0x7FFFFFFFFFFFULL) continue;
             uint32_t C = *(uint32_t *)(uintptr_t)(slot - 8);
             if (C < (uint32_t)(maxidx + 1) || C > 128 || C > (uint32_t)nidx + 64) continue;
             if (!range_accessible((uintptr_t)p, ((C + 31) / 32) * 4, 0)) continue;
@@ -867,21 +910,43 @@ static int find_tls_bitmap_slot(uint8_t *ntdll, const uint32_t *idxs, int nidx, 
                 if (!((bits[idxs[i] >> 5] >> (idxs[i] & 31)) & 1)) { ok = 0; break; }
             }
             if (!ok) continue;
-            if (!tls_heap_valid || !tls_heap_valid((HANDLE)(uintptr_t)heap, 0, NULL)) continue;
-            if (found && found != (void *)(uintptr_t)slot) return -1; /* ambiguous */
-            found = (void *)(uintptr_t)slot;
-            found_cap = C;
-            found_cap_ptr = (uint32_t *)(uintptr_t)(slot - 8);
-            found_heap = (void *)(uintptr_t)heap;
-            nfound = 1;
+            if (ncand >= (int)(sizeof(cands) / sizeof(cands[0]))) return -1; /* too ambiguous */
+            cands[ncand].slot = slot;
+            cands[ncand].cap = C;
+            ncand++;
         }
     }
-    if (!found) return -1;
-    (void)nfound;
-    *out_slot = found;
-    *out_cap = found_cap_ptr;
-    *out_heap = found_heap;
-    *out_count = found_cap;
+    if (ncand == 0) return -1;
+    uint64_t use_slot = 0;
+    uint32_t use_cap = 0;
+    void *heap = NULL;
+    if (ncand > 1) {
+        /* Several pointer slots match the bitmap pattern (can happen when the
+           loader keeps the bits in a buffer). Prefer the one preceded by a
+           valid private heap handle (newer ntdll); if that is not unique the
+           layout is not recognised and we stay in legacy mode. */
+        int good = 0;
+        for (int i = 0; i < ncand; i++) {
+            uint64_t c = *(uint64_t *)(uintptr_t)(cands[i].slot - 0x20);
+            uint64_t img_end = (uintptr_t)ntdll + nt->OptionalHeader.SizeOfImage;
+            if (c < 0x10000 || c > 0x7FFFFFFFFFFFULL) continue;
+            if (c >= (uintptr_t)ntdll && c < img_end) continue;
+            if (tls_heap_ok((void *)(uintptr_t)c)) { use_slot = cands[i].slot; use_cap = cands[i].cap; heap = (void *)(uintptr_t)c; good++; }
+        }
+        if (good != 1) return -1;
+    } else {
+        use_slot = cands[0].slot;
+        use_cap = cands[0].cap;
+        heap = find_tls_heap(ntdll, use_slot);
+        if (!heap) {
+            mm_log("[mm] tls: no usable loader TLS heap (neither slot-0x20 nor PEB->ProcessHeap)\n");
+            return -1;
+        }
+    }
+    *out_slot = (void *)(uintptr_t)use_slot;
+    *out_cap = (uint32_t *)(uintptr_t)(use_slot - 8);
+    *out_heap = heap;
+    *out_count = use_cap;
     return 0;
 }
 

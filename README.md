@@ -370,7 +370,7 @@ loaded by the same in-memory mapper (`src/stub/mm.c`):
 | --- | --- |
 | Mapping | Allocates the whole `SizeOfImage`, copies headers and sections, applies base relocations. |
 | Imports | System DLLs are resolved through `LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_SYSTEM32)`; embedded modules are mapped recursively and resolved through their own export tables, including forwarders. |
-| Static TLS | Manual modules with a TLS directory are appended to ntdll's own TLS module list (`LdrpTlsList`) with an index taken from the loader's bitmap. ntdll then allocates their blocks for new threads and preserves them whenever it rebuilds TLS vectors (each static-TLS DLL load). The startup thread's vector and block are built in the loader's format from `LdrpTlsHeap`, so ntdll frees them at thread exit. The list/bitmap locations are discovered at runtime and validated against the loaded modules' TLS directories; if that fails (unknown build), legacy mode keeps the startup thread's vector at high indices (>= 32) and saves/restores it around the thread lifetime. |
+| Static TLS | Manual modules with a TLS directory are appended to ntdll's own TLS module list (`LdrpTlsList`) with an index taken from the loader's bitmap, so ntdll allocates their blocks for new threads and preserves them whenever it rebuilds TLS vectors (each static-TLS DLL load, on builds that do that). Everything is located at runtime by scanning and validating ntdll's writable data against the loaded modules' TLS directories: the list head, the bitmap (buffer pointer slot, capacity and bit words) and the heap used for TLS vectors/blocks. The heap is looked up dynamically too (a private handle right after the bitmap fields on newer ntdll builds, or `PEB->ProcessHeap` on older Windows 10 builds such as 19041/19045), and checked with `HeapValidate`. The startup thread's vector and block are built in the loader's format (base pointer stored at `block - 8`), so ntdll frees them at thread exit. If discovery or validation fails (unknown build), legacy mode keeps the startup thread's vector at high indices (>= 32) and saves/restores it around the thread lifetime. |
 | Load config | Writes the security cookie and patches CFG check/dispatch pointers to stub gadgets. |
 | Exceptions | Registers `.pdata` through `RtlAddFunctionTable`. |
 | Protection | Applies per-section page protections (RX / RO / RW). |
@@ -528,7 +528,8 @@ pass on the development machine, Windows x64):
 - `t_tls.py`: loads static-TLS DLLs (`msctf.dll`, `dwrite.dll`, `dbghelp.dll`,
   `uxtheme.dll`) through `ctypes`, runs four Python threads while the loader
   rebuilds TLS vectors, and starts one more thread afterwards; all results
-  intact.
+  intact. With `PYCKER_VERBOSE=1` the log shows the discovered
+  `LdrpTlsList`/bitmap/heap and `python314.dll: TLS index=... (loader list)`.
 - `gui_hello.py --trim --noconsole`: real window created and closed via
   `--auto-close` (Win32 message loop, `ctypes` window procedure, lazily loaded
   system DLLs); exits with code 0.
